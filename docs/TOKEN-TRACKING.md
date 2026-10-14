@@ -153,39 +153,67 @@ What consumes it: only `~/ralph/daily-tps.py` (throughput per day for the Ralph 
 
 **Discrepancy worth knowing about:** OpenCode's `cache.read` (476M) is about 10% of its input, while vLLM's own prefix-cache hit rate is about 82% (cache hits 4.85e8 of 5.88e8 queries in the current session). Both are real, but they measure different things (OpenCode's per-message field versus the server's prefix-cache counters); I did not trace why they differ so much. Treat the **server counters (trackers A and B) as the reliable cache figure** and OpenCode's as per-client reporting.
 
-## 6a. Other harnesses: Pi and the Codex "DeepSeek" harness
+## 6a. Pi and the DeepSeek Harness (`dsh`): logging cached tokens against vLLM
 
-Rule for any harness: the **server-side trackers (A and B) already count every client**, so cached tokens are captured as long as vLLM has the section 2 flags. A harness only needs configuring if you want *its own* stats (per-session cache, cost) to be right, or if you want the cache to actually hit. Three things decide that, for every harness:
+Neither tool is installed on Ember. This section comes from reading their source (read-only, nothing executed) and is marked where something is inferred or untested.
 
-1. **The request must ask for usage.** On streaming Chat Completions that means `stream_options: {"include_usage": true}`; otherwise vLLM returns no usage block and the harness logs zeros.
-2. **vLLM must report cached tokens in that usage block**: `--enable-prompt-tokens-details` gives `usage.prompt_tokens_details.cached_tokens` (Chat Completions). For the Responses API the equivalent field is `input_tokens_details.cached_tokens` **(unverified on this vLLM build)**.
-3. **The prompt prefix must be stable between turns**, or the prefix cache misses regardless of logging: no timestamps or random ids in the system prompt, tool definitions in a fixed order, history only appended to.
+- **Pi:** [earendil-works/pi](https://github.com/earendil-works/pi) (formerly badlogic/pi-mono), commit `195120a` of 2026-10-14; `@earendil-works/pi-ai` 1.2.0.
+- **DeepSeek Harness (`dsh`):** [deepseek-ai/deepseek-harness](https://github.com/deepseek-ai/deepseek-harness), commit `d7432673`, 0.2.1-alpha.2 (developer preview; the README warns of compatibility-breaking changes).
 
-### Pi (not installed on Ember, so the following comes from Pi's documentation, not from testing here)
+### 6a.1 How they relate
 
-Source: [Pi `models.md`, v0.83.0](https://app.unpkg.com/@earendil-works/pi-coding-agent@0.83.0/files/docs/models.md). Pi reads custom providers from `~/.pi/agent/models.json`; vLLM is listed as supported through the `openai-completions` API type. Settings relevant to token and cache logging:
+`dsh` talks to OpenAI-compatible servers (vLLM) through its **`@deepseek-ai/dsh-llm-pi-ai`** adapter, which wraps the same `@earendil-works/pi-ai` library that Pi uses (dsh pins `^1.0.2`). So the usage parsing in 6a.3 applies to both. Caveat: I read pi-ai 1.2.0 in the Pi repo; the version dsh installs may be an older 1.x release, so confirm with the end-to-end check in 6a.7.
 
-| Setting | Why it matters |
-|---------|----------------|
-| `compat.supportsUsageInStreaming` | Default `true`; Pi then sends `stream_options: {include_usage: true}`. Leave it `true` for vLLM. If it is set to `false`, no usage comes back and Pi logs no tokens. |
-| `compat.supportsDeveloperRole: false` | Recommended for vLLM so the system prompt is sent as a `system` message. |
-| `compat.thinkingFormat` | Pick the format matching the served model (docs list `deepseek`, `qwen`, `chat-template`, `qwen-chat-template`, among others). A wrong format changes the request and can change the prompt, which affects cache hits. |
-| `compat.sessionAffinityFormat` | Optional session-affinity headers for `openai-completions`; useful if requests are routed through a proxy or load balancer in front of vLLM. Not needed for a single vLLM endpoint. |
-| `models[].cost` `{input, output, cacheRead, cacheWrite}` | Per-million-token rates. **Defaults to all zeros**, so Pi shows $0 for local models until you set them. Copy the rates from `model_pricing.py` (section 5). |
-| `models[].contextWindow`, `maxTokens` | Match the server (`--max-model-len`, 262144 on Ember). |
+`dsh`'s other adapter, `@deepseek-ai/dsh-llm-deepseek`, speaks **Anthropic Messages only** (default `https://api.deepseek.com/anthropic`, no protocol setting). It is for DeepSeek's hosted API and is not the one to use for vLLM.
 
-Starting point for the second machine (head Spark's endpoint, adjust the id to the served model name):
+### 6a.2 Three rules that decide whether cache is logged and hits
+
+1. **The request must ask for usage:** `stream_options: {"include_usage": true}` on streaming Chat Completions.
+2. **vLLM must return cached counts:** it needs `--enable-prompt-tokens-details`, which puts `usage.prompt_tokens_details.cached_tokens` in the response. Without it the harness sees nothing to log and **records zero cache silently**.
+3. **The prompt prefix must stay the same between turns**, or vLLM's prefix cache misses regardless of logging (6a.6).
+
+### 6a.3 How each tool reads usage (verified in source)
+
+Pi's `openai-completions` provider (`packages/ai/src/api/openai-completions.ts`):
+
+- Sends `stream_options: {include_usage: true}` unless `compat.supportsUsageInStreaming` is `false` (lines 834-835; the default is `true`, line 1649).
+- Reads usage from **every chunk that carries it, last one wins**, before checking for choices, so vLLM's final usage-only chunk (`choices: []`) is handled (lines 568-569). I checked that the stream loop has no early exit that skips it. (A Pi fork, oh-my-pi, had a bug of exactly that kind: its issue #5022 reports vLLM `cached_tokens` always showing 0.)
+- `parseChunkUsage` (lines 1519-1560):
+  - `cacheRead = prompt_tokens_details.cached_tokens ?? prompt_cache_hit_tokens ?? cached_tokens ?? 0`. The second is DeepSeek's hosted-API field, the third is Kimi's.
+  - `cacheWrite = prompt_tokens_details.cache_write_tokens || 0`.
+  - `input = max(0, prompt_tokens - cacheRead - cacheWrite)`. **The counts are disjoint**: `input` is only the uncached part.
+  - `output = completion_tokens` (reasoning tokens included); `reasoning = completion_tokens_details.reasoning_tokens` when present.
+  - `prompt_cache_miss_tokens` is **not read**.
+- If the server returns no details, `cacheRead` is 0 and `input` is the whole prompt, with no warning. If no usage chunk arrives at all, usage stays zero.
+- Responses API path (`openai-responses-shared.ts`): reads `input_tokens_details.cached_tokens`. Not relevant to vLLM Chat Completions.
+
+`dsh` (`packages/llm/llm-pi-ai/src/stream.ts` `mapUsage`, lines 24-30):
+
+- `inputTokens = usage.input`, `outputTokens = usage.output`, `totalTokens`.
+- `cacheReadTokens` and `cacheWriteTokens` are **only set when greater than 0**; otherwise the field is absent, not 0.
+- Reasoning tokens are folded into output; there is no separate reasoning count from this adapter.
+- The contract (`packages/llm/llm/src/types.ts:168-187`) is disjoint: billed input = `inputTokens + cacheReadTokens + cacheWriteTokens`.
+- The `dsh-llm-deepseek` adapter reads Anthropic-style `cache_read_input_tokens` / `cache_creation_input_tokens`. I found no `prompt_cache_hit_tokens`, `prompt_cache_miss_tokens` or `cached_tokens` anywhere in it, despite its README saying it "maps DeepSeek's cache-hit metrics" (true only for the Messages-style fields).
+
+### 6a.4 Configuration
+
+**Pi** (`~/.pi/agent/models.json`; agent dir defaults to `~/.pi/agent`, override with `PI_CODING_AGENT_SESSION_DIR` for sessions). Example adapted from the docs for vLLM; the shape matches the docs' Ollama example, but this exact file is untested:
 
 ```json
 {
   "providers": {
-    "local-dspark": {
-      "baseUrl": "http://127.0.0.1:8889/v1",
+    "local-vllm": {
+      "baseUrl": "http://HOST:8889/v1",
       "api": "openai-completions",
-      "apiKey": "<the vLLM key>",
-      "compat": { "supportsDeveloperRole": false, "supportsUsageInStreaming": true },
+      "apiKey": "local",
+      "compat": {
+        "supportsDeveloperRole": false,
+        "supportsUsageInStreaming": true,
+        "thinkingFormat": "qwen-chat-template"
+      },
       "models": [{
-        "id": "Qwen3.8-Flash-Next-NVFP4",
+        "id": "<served-model-name>",
+        "reasoning": true,
         "contextWindow": 262144,
         "maxTokens": 32000,
         "cost": { "input": 0.15, "output": 0.47, "cacheRead": 0.016, "cacheWrite": 0 }
@@ -195,37 +223,76 @@ Starting point for the second machine (head Spark's endpoint, adjust the id to t
 }
 ```
 
-Check the exact top-level key names against the docs for the installed Pi version; the rates above are the Qwen3.8-Flash figures from `model_pricing_overrides.json`.
+- `apiKey` can be a literal, `$NAME` / `${NAME}`, or `!command`.
+- Custom-model defaults: `reasoning: false`, `contextWindow: 128000`, `maxTokens: 16384`, **`cost` all zero** (so no dollar figure appears until you set it).
+- `thinkingFormat` must match the served model's chat template (options include `deepseek`, `qwen`, `qwen-chat-template`, `chat-template`, `zai`, `together`, `openrouter`). Auto-detection only picks `deepseek` for the DeepSeek host and otherwise `openai`, so a local vLLM needs it set. The rates above are the Qwen3.8-Flash figures from section 5; use the rates for whichever model your colleague serves.
 
-**Not confirmed:** whether Pi fills its `cacheRead` stat from vLLM's `prompt_tokens_details.cached_tokens`, and where Pi stores its session logs. I found nothing that says either way. Verify after installing (see "How to verify a harness" below).
+**`dsh`** (`$DSH_HOME/profiles/<profile>/cordis.patch.yml`; `DSH_HOME` defaults to `~/.dsh`). Assembled from the adapter README and config schema, **untested**:
 
-### Codex "DeepSeek" harness (on Ember)
-
-What exists on Ember (verified):
-
-- Launchers `~/.local/bin/codex-local` and `~/.local/bin/codex-deepseek` are **identical**: they export `VLLM_API_KEY` from `~/.dspark_api_key` and run `codex --profile local-model`. The `deepseek` name is historical; it uses whichever model is served.
-- `~/.codex/local-model.config.toml` and `deepseek.config.toml` are identical: provider `local-dspark`, `base_url = http://127.0.0.1:8889/v1`, **`wire_api = "responses"`** (the OpenAI Responses API, not Chat Completions), `model_context_window = 262144`, `model_reasoning_effort = "low"`, and `model_catalog_json = ~/.codex/local-models.json`.
-- `~/.codex/local-models.json` still labels the model "DeepSeek V4 Flash 0731 DSpark" while the slug is `Qwen3.8-Flash-Next-NVFP4`. Cosmetic, but anything keyed on the display name will be wrong.
-- Codex writes one `token_usage_record` per response into `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`, with `input_tokens`, `cached_input_tokens`, `cache_write_input_tokens`, `output_tokens`, `reasoning_output_tokens`. (Seen in a 26 Sep session on an OpenAI model.)
-
-What is **not** confirmed: I found no recent Codex session against the local vLLM model, so I could not confirm that vLLM's Responses endpoint returns cached-token counts that Codex records. To check it:
-
-```bash
-codex-local exec "reply with the word ok"      # run twice with the same long prompt
-f=$(ls -t ~/.codex/sessions/*/*/*/*.jsonl | head -1)
-grep token_usage_record "$f" | python3 -c "import sys,json;[print(json.loads(l)['payload']['usage']) for l in sys.stdin]"
+```yaml
+- name: '@deepseek-ai/dsh-llm-pi-ai'
+  config:
+    providers:
+      local-vllm:
+        apiKeyEnv: VLLM_API_KEY          # a placeholder value is fine, but a key or Authorization header is required
+        api: openai-completions
+        baseURL: http://HOST:8889/v1
+        compat:
+          supportsUsageInStreaming: true # set explicitly; the default for an unknown baseURL is in the external pi-ai code
+        models:
+          - id: <served-model-name>
+            contextWindow: 131072
 ```
 
-If `cached_input_tokens` stays 0 on the second run while vLLM's `prefix_cache_hits_total` rises, the server is caching but the Responses usage block is not carrying the count. The server counters (trackers A and B) are still correct in that case.
+A hand-declared route needs `api`, `baseURL` and a non-empty `models` list.
 
-DeepSeek's own hosted API reports cache hits as `prompt_cache_hit_tokens` / `prompt_cache_miss_tokens` in `usage` (from my knowledge of that API, not verified here). Local vLLM does not emit those; it uses the OpenAI-style `prompt_tokens_details.cached_tokens`. A harness written for the hosted DeepSeek API, or a proxy that normalises its fields, will read zero cache hits from vLLM unless it also understands the OpenAI-style field.
+### 6a.5 Where the numbers end up
 
-### How to verify a harness is logging cache correctly
+| | Pi | dsh |
+|---|----|-----|
+| Session log | `~/.pi/agent/sessions/--<path>--/<timestamp>_<id>.jsonl` | JSONL, zstd-compressed by default (`session.v4.jsonl.zstd`) under `<root>/--<cwd>--/<id>/`. `root` is a required setting with no default that I could find. Set `compression: 'none'` for plain text. |
+| Usage record | `message.usage = {input, output, cacheRead, cacheWrite, reasoning?, totalTokens, cost:{input,output,cacheRead,cacheWrite,total}}` on each assistant entry; plus separate `{"type":"usage"}` entries | `assistant/message` event with `data.usage = {inputTokens, outputTokens, totalTokens?, cacheReadTokens?, cacheWriteTokens?, reasoningTokens?}`; raw `{type:"usage"}` chunk also kept in `data.stream` |
+| Live display | Footer `↑input ↓output R<cacheRead> W<cacheWrite> CH<hit%> $cost`; `/session`; `/export` (HTML or JSONL); RPC `get_session_stats` | Web UI stats line and per-turn panel; TUI footer shows cache hit rate; `dsh --profile headless --json "task"` streams NDJSON with per-step usage |
+| Hit-rate formula | `cacheRead / (input + cacheRead + cacheWrite)` (latest request) | same formula |
+| Cost | Calculated from `models[].cost` (per million, optional `tiers`). Shown only when non-zero. | **Not implemented**: the harness zeroes pi-ai's cost data and no price setting exists. Compute spend outside it (section 5) from the session file. |
 
-1. Note the server counters: `curl -s 127.0.0.1:8889/metrics | grep -E '^vllm:prefix_cache_(queries|hits)_total'`.
-2. In the harness, send the same long prompt (a few thousand tokens) twice in the same session.
-3. Re-read the server counters: hits should rise by roughly the prompt length on the second request.
-4. Compare with what the harness reports for that request (Pi's cache-read figure, Codex's `cached_input_tokens`, OpenCode's `tokens.cache.read`). If the server rose and the harness did not, the harness is not reading the usage field (flags 1 or 2 above). If neither rose, the prefix is not stable (flag 3).
+`dsh` quirks: a step omits usage entirely if any retried attempt had no usage sample, and the NDJSON stream is a lossy projection (long strings truncated to 8 KiB), so use the session file for accounting.
+
+### 6a.6 What breaks the vLLM prefix cache (hit rate, not logging)
+
+- **Pi:** by default it sends no session-affinity headers to a non-OpenRouter host (fine for a single vLLM endpoint). **`PI_CACHE_RETENTION=long` makes Pi add `prompt_cache_key` and `prompt_cache_retention: "24h"` to the request body for hosts that are not excluded, which includes vLLM; I could not verify that vLLM accepts them, so leave it unset.** The system-prompt builder contains no date or time. **Compaction rewrites history** and costs a cache miss (defaults: on, 16384 reserve tokens, 20000 recent tokens kept). Replayed assistant history is shaped differently when `requiresReasoningContentOnAssistantMessages` is on (default only for the DeepSeek host), and toggling thinking changes the rendered template; both change the prefix (inferred, not tested).
+- **`dsh`:** the system prompt is the very start of the prefix, so any change (plan mode, skills, templated variables) invalidates the cache from the first token. The in-history system-prompt update that avoids this is **not available on hand-declared routes like vLLM**; they get concatenated system messages and the full tool list on every request. Tool order is deterministic (`toolOrder` config, else alphabetical), but any tool-schema change invalidates from the changed token. The compaction summary call reuses the same prefix when it uses the same provider and model; a different summariser model forfeits that. `dsh` passes a session id to pi-ai and I found no `cache_salt` or `prompt_cache_key` use.
+- **Both:** vLLM's cache works in blocks, so a hit is rounded down to a block boundary, and short prompts can show zero cached tokens. Keep the system prompt and tool list constant within a session.
+
+### 6a.7 How to verify end to end (suggested; I did not run these)
+
+1. **Raw server truth.** Send the same long (a few thousand tokens) prompt twice:
+   ```bash
+   curl -s http://HOST:8889/v1/chat/completions -H 'content-type: application/json' \
+     -d '{"model":"<served-model-name>","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"<long fixed text>"}]}' | tail -5
+   ```
+   On the second call the final chunk should show `usage.prompt_tokens_details.cached_tokens > 0`. If it is `null` or missing, fix vLLM (`--enable-prompt-tokens-details`) before blaming the harness.
+2. **Server counters.** Note `curl -s HOST:8889/metrics | grep -E 'vllm:prefix_cache_(queries|hits)_total'`, run a 2-3 turn session in the harness, read them again. Hits should rise.
+3. **Pi:** sum its record and compare:
+   ```bash
+   jq -s '[.[]|select(.type=="message" and .message.role=="assistant")|.message.usage]
+          |{input:(map(.input)|add), cacheRead:(map(.cacheRead)|add)}' ~/.pi/agent/sessions/*/<file>.jsonl
+   ```
+   Expect `cacheRead` close to the rise in `prefix_cache_hits_total`, and `input + cacheRead` close to the rise in `prefix_cache_queries_total`. vLLM counts in blocks, and retries and compaction calls add to its numbers, so small differences are normal.
+4. **dsh:** run the same session twice with `dsh --profile headless --json --session-id s1 "task"`, then inspect the NDJSON usage events, or `zstd -dc session.v4.jsonl.zstd | grep cacheReadTokens`. `inputTokens + cacheReadTokens` should equal vLLM's `prompt_tokens` for the call. If `cacheReadTokens` is absent and `inputTokens` equals the full `prompt_tokens`, the installed pi-ai is not reading vLLM's field.
+5. **Compare** against the server-side trackers (A and B in section 1), which count every client regardless of the harness.
+
+### 6a.8 Not determined
+
+- Whether a vLLM-served model rejects any extra body fields Pi can send (`prompt_cache_key`, `cache_control`); not tested.
+- The pi-ai version `dsh` actually installs, and whether it matches 1.2.0's behaviour.
+- `dsh`'s default session root path, and any telemetry or export beyond the session file and NDJSON stream.
+- Whether Pi's tool order is deterministic between turns, and whether third-party extensions change the prompt.
+- No upstream issue specifically about cached-token accounting with local OpenAI-compatible servers was found for Pi or `dsh`. Related reports: vLLM forum and DGX Spark threads where `prompt_tokens_details` is null unless `--enable-prompt-tokens-details` is set.
+
+### 6a.9 Codex on Ember (for completeness)
+
+Ember's own `codex-local` / `codex-deepseek` launchers are identical scripts that run `codex --profile local-model` against `http://127.0.0.1:8889/v1` using `wire_api = "responses"`. Codex logs `cached_input_tokens` per response in `~/.codex/sessions/**/rollout-*.jsonl`. I found no recent Codex session against the local model, so I could not confirm that vLLM's Responses endpoint returns cached counts that Codex records. Its model catalogue still labels the model "DeepSeek V4 Flash 0731 DSpark" while the slug is `Qwen3.8-Flash-Next-NVFP4`.
 
 ## 7. Backfilling SparkDash totals from the Hermes ledger
 
@@ -301,7 +368,7 @@ Notes: the image name `sparkdash-sparkdash` is what `docker compose` built on Em
 6. **SparkDash:** deploy it with both Sparks in `config/sparks.json`; set `llmMonitoring: true` on the head only; leave the ledger file in `config/` on a bind mount so it survives container rebuilds (do not delete it).
 7. **Backfill** (section 7) once the collector has been running, if you want history in SparkDash.
 8. **OpenCode:** nothing to configure for tracking; it writes `opencode.db` automatically. Use the query in section 6 for per-client numbers and price them with `model_pricing.py`.
-   **Pi / Codex:** set `supportsUsageInStreaming`, per-model `cost` rates and a stable prompt prefix as in section 6a, then run its "How to verify a harness" check.
+   **Pi / dsh:** configure the vLLM provider, usage-in-streaming, per-model cost (Pi only; dsh has no cost) and a stable prompt prefix as in section 6a.4, then run the checks in 6a.7.
 9. **Back up** `~/.hermes/server_tokens.json` and `sparkDash/config/llm-token-totals.json`: they are the only copy of the history, because vLLM counters reset.
 
 ## 9. Known gaps and caveats
@@ -312,6 +379,7 @@ Notes: the image name `sparkdash-sparkdash` is what `docker compose` built on Em
 - **SparkDash series for non-running models.** `ember:8888` (DeepSeek) and `ember:8890` (GLM) remain in the ledger as historical series with `null` live counters, because those engines are not currently running.
 - **Cost is an estimate** and only appears in the Mattermost TokenReport, not in SparkDash.
 - **OpenCode** reports `cost: 0` for local models and its cache-read figure differs from vLLM's (section 6).
+- **Harness cache logging** is verified from source only for Pi and dsh (section 6a); neither is installed on Ember, so run 6a.7 on the machine that uses them.
 - **Single-port collector** **(unverified)**: `server_tokens_collect.py` reads one `VLLM_PORT`.
 
 ## 10. Quick verification commands
