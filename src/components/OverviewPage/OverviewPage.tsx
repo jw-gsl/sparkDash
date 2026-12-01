@@ -11,6 +11,7 @@ import { FleetKpis, type KpiVisibility } from "./FleetKpis";
 import { ACTIVITY_ID, ENERGY_ID, TOKENS_ID } from "../../constants";
 import { SparkCard } from "./SparkCard";
 import { ActivityFeed } from "./ActivityFeed";
+import { OverviewLayout, type OverviewBlockDef } from "./OverviewLayout";
 import { ActivityIcon, PowerOnIcon, RotateIcon } from "../ui/icons";
 import { formatMb } from "../../shared/formatBytes";
 import { vramContextFor } from "../../shared/vramBreakdown";
@@ -209,6 +210,79 @@ export function OverviewPage({
     );
   }
 
+  const kpisOn = !kpis || [kpis.decode, kpis.power, kpis.memory, kpis.tokens].some((v) => v !== false);
+  const blocks: OverviewBlockDef[] = [
+    {
+      id: "sparks",
+      title: `Sparks · ${visibleSparks.length}`,
+      size: "wide",
+      node: (
+        <div className="ov-sparks" data-count={visibleSparks.length}>
+          {visibleSparks.length === 0 && (
+            <p className="panel ov-empty">No units match the current search and status filters.</p>
+          )}
+          {visibleSparks.map((spark) => {
+            const ctx = cardContext.get(spark.id);
+            return (
+              <SparkCard
+                key={spark.id}
+                spark={spark}
+                headSpark={ctx?.head ?? null}
+                fleet={sparks}
+                vramContext={ctx?.vram ?? null}
+                temperatureUnit={temperatureUnit}
+                onSelect={onSelectSpark}
+              />
+            );
+          })}
+        </div>
+      ),
+    },
+    ...(kpisOn
+      ? [{ id: "kpis", title: "Fleet KPIs", size: "wide" as const, node: <FleetKpis sparks={visibleSparks} snapshotKey={sparks} show={kpis} /> }]
+      : []),
+    ...(showInferenceActivity
+      ? [{ id: "inference", title: "Inference traffic", size: "small" as const, selfTitled: true, node: <InferenceTrafficCard /> }]
+      : []),
+    ...(showFleetEnergy
+      ? [{
+          id: "energy",
+          title: "Fleet energy",
+          size: "small" as const,
+          selfTitled: true,
+          node: (
+            <FleetEnergyCard
+              nodeCount={sparks.length}
+              nodeNames={Object.fromEntries(sparks.map((s) => [s.id, s.name]))}
+              onOpenDetails={onNavigate ? () => onNavigate(ENERGY_ID) : undefined}
+            />
+          ),
+        }]
+      : []),
+    ...(showLlmTokenTotals
+      ? [{
+          id: "tokens",
+          title: "LLM token totals",
+          size: "small" as const,
+          selfTitled: true,
+          node: <FleetTokenTotals onOpenDetails={onNavigate ? () => onNavigate(TOKENS_ID) : undefined} />,
+        }]
+      : []),
+    ...(showActivityFeed
+      ? [{
+          id: "activity",
+          title: "Recent activity",
+          size: "small" as const,
+          selfTitled: true,
+          node: (
+            <section className="panel ov-card" aria-label="Recent activity">
+              <ActivityFeed limit={6} onSelectSpark={onSelectSpark} onViewAll={onNavigate ? () => onNavigate(ACTIVITY_ID) : undefined} />
+            </section>
+          ),
+        }]
+      : []),
+  ];
+
   const onlineCount = visibleSparks.filter((s) => s.online).length;
   const memTotalMb = sparks.reduce((n, s) => n + (s.metrics.gpu?.vram?.total || s.metrics.unifiedMemory?.total || 0), 0);
 
@@ -313,39 +387,7 @@ export function OverviewPage({
         </div>
       ) : null}
 
-      <div className="ov-grid">
-        <div className="ov-sparks" data-count={visibleSparks.length}>
-          {visibleSparks.length === 0 && (
-            <p className="panel ov-empty">No units match the current search and status filters.</p>
-          )}
-          {visibleSparks.map((spark) => {
-            const ctx = cardContext.get(spark.id);
-            return (
-              <SparkCard
-                key={spark.id}
-                spark={spark}
-                headSpark={ctx?.head ?? null}
-                vramContext={ctx?.vram ?? null}
-                temperatureUnit={temperatureUnit}
-                onSelect={onSelectSpark}
-              />
-            );
-          })}
-        </div>
-        <FleetKpis sparks={visibleSparks} snapshotKey={sparks} show={kpis} />
-        {showFleetEnergy || showLlmTokenTotals || showActivityFeed || showInferenceActivity ? (
-        <div className="ov-side">
-          {showInferenceActivity ? <InferenceTrafficCard /> : null}
-          {showFleetEnergy ? <FleetEnergyCard nodeCount={sparks.length} nodeNames={Object.fromEntries(sparks.map((s) => [s.id, s.name]))} onOpenDetails={onNavigate ? () => onNavigate(ENERGY_ID) : undefined} /> : null}
-          {showLlmTokenTotals ? <FleetTokenTotals onOpenDetails={onNavigate ? () => onNavigate(TOKENS_ID) : undefined} /> : null}
-          {showActivityFeed ? (
-            <section className="panel ov-card" aria-label="Recent activity">
-              <ActivityFeed limit={6} onSelectSpark={onSelectSpark} onViewAll={onNavigate ? () => onNavigate(ACTIVITY_ID) : undefined} />
-            </section>
-          ) : null}
-        </div>
-        ) : null}
-      </div>
+      <OverviewLayout blocks={blocks} />
     </div>
   );
 }

@@ -1,4 +1,5 @@
 import { benchId } from "../../constants";
+import type { ReplicaRow } from "../../shared/routerReplicas";
 import { BenchIcon } from "../bench/BenchIcon";
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import type { LlmMetrics, LlmBenchTarget } from "../../api/types";
@@ -41,6 +42,8 @@ interface LlmPanelProps {
   shareImage?: boolean;
   onRemovePort?: (port: number) => void;
   className?: string;
+  /** Data-parallel replicas behind this lane's router, matched to Sparks. */
+  replicas?: ReplicaRow[];
 }
 
 const VLLM_METRIC_INFO = {
@@ -377,6 +380,7 @@ export function LlmPanel({
   shareImage = false,
   onRemovePort,
   className,
+  replicas = [],
 }: LlmPanelProps) {
   // Tail keyed by port so multi-port LLM sparklines stay distinct (8b).
   const genHistory = useMetricsHistoryTail(sparkId, `llm:${llmPort}.tps`);
@@ -878,6 +882,48 @@ export function LlmPanel({
 
           <LlmDailyChart sparkId={sparkId} llmPort={llmPort} />
           <LlmTrendChart sparkId={sparkId} llmPort={llmPort} />
+
+          {replicas.length > 1 && (
+            <div className="sp-replicas" aria-label="Data-parallel replicas">
+              <div className="sp-replicas__head">
+                <span className="eyebrow">
+                  Data-parallel · {replicas.length} replicas
+                  {llm?.router?.complete === false ? " · some replicas not answering" : ""}
+                </span>
+                <span className="text-muted" title="Figures above are summed across every replica. Prefix hits = requests routed to a replica that already held the prompt prefix.">
+                  {llm?.router?.prefixHits != null ? `${llm.router.prefixHits.toLocaleString()} prefix-routed` : ""}
+                  {llm?.router?.coldBalanced != null ? ` · ${llm.router.coldBalanced.toLocaleString()} balanced` : ""}
+                  {llm?.router?.spillovers ? ` · ${llm.router.spillovers.toLocaleString()} spillovers` : ""}
+                </span>
+              </div>
+              <table className="sp-replicas__table mono">
+                <thead>
+                  <tr>
+                    <th>Replica</th>
+                    <th>Decode</th>
+                    <th>Run / wait</th>
+                    <th>KV</th>
+                    <th>Routed</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {replicas.map((r) => (
+                    <tr key={r.url} className={r.healthy ? undefined : "text-danger"} title={r.url}>
+                      <td>
+                        <i className={`sdot ${r.healthy && r.scraped ? "" : "sdot--off"}`} aria-hidden /> {r.spark?.name ?? r.host ?? r.url}
+                      </td>
+                      <td>{r.generationTps != null ? `${r.generationTps.toFixed(1)} tok/s` : "—"}</td>
+                      <td>
+                        {r.requestsRunning != null ? Math.round(r.requestsRunning) : "—"} / {r.requestsWaiting != null ? Math.round(r.requestsWaiting) : "—"}
+                      </td>
+                      <td>{r.kvCacheUsage != null ? `${Math.round(r.kvCacheUsage * 100)}%` : "—"}</td>
+                      <td>{r.share != null ? `${Math.round(r.share * 100)}%` : "—"}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
 
           <div className="sp-tiles">
             {showEngineTiles && kvValue != null && tile("kvCache", "KV cache", kvValue, { tone: kvTone, sub: kvSub || undefined })}

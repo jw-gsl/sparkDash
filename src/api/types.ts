@@ -456,6 +456,12 @@ export interface LlmMetrics {
   /** vLLM speculative/MTP acceptance rate (accepted/drafted, 0–1). null when unavailable. */
   mtpAcceptanceRate?: number | null;
   /**
+   * Data-parallel prefix router in front of several engine replicas (e.g.
+   * inkling-2-mini, one vLLM per Spark). When `aggregated`, the throughput,
+   * token and inference-health figures above are summed across every replica.
+   */
+  router?: LlmRouter | null;
+  /**
    * Observational exposure hint from unauthenticated probe reachability +
    * configured target host scope. null when auth status is unknown.
    * Does not claim process bind address.
@@ -467,6 +473,33 @@ export interface LlmMetrics {
    */
   lastActiveAt?: number | null;
   error: string | null;
+}
+
+export interface LlmRouterBackend {
+  url: string;
+  healthy: boolean;
+  /** Requests in flight through the router to this replica. */
+  inflight: number | null;
+  /** Requests the router has sent here since it started. */
+  requests: number | null;
+  cachedPrefixes: number | null;
+  /** Whether this poll read the replica's own /metrics. */
+  scraped: boolean;
+  generationTps: number | null;
+  requestsRunning: number | null;
+  requestsWaiting: number | null;
+  kvCacheUsage: number | null;
+}
+
+export interface LlmRouter {
+  prefixHits: number | null;
+  coldBalanced: number | null;
+  spillovers: number | null;
+  /** Figures on the lane are summed across all replicas. */
+  aggregated: boolean;
+  /** Every replica answered this poll (false = some counters carried from cache). */
+  complete: boolean;
+  backends: LlmRouterBackend[];
 }
 
 /** One UTC day of busy tok/s rollups (null avg = no busy samples). */

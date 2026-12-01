@@ -14,6 +14,7 @@ import { computeVramBreakdown, type VramBreakdownContext } from "../../shared/vr
 import { ImageIcon, PowerOnIcon } from "../ui/icons";
 import { formatCtx } from "./fleetStats";
 import { ModelLauncher } from "./ModelLauncher";
+import { findReplicaOf, replicaRows, type ReplicaRow } from "../../shared/routerReplicas";
 
 type Unit = "celsius" | "fahrenheit";
 
@@ -64,9 +65,14 @@ function Bar({
   );
 }
 
+function replicaName(r: ReplicaRow): string {
+  return r.spark?.name ?? r.host ?? r.url;
+}
+
 function SparkCardImpl({
   spark,
   headSpark,
+  fleet,
   vramContext = null,
   temperatureUnit,
   onSelect,
@@ -74,6 +80,8 @@ function SparkCardImpl({
   spark: SparkSnapshot;
   /** The head this worker serves for (workers only). */
   headSpark?: SparkSnapshot | null;
+  /** Every unit, to name data-parallel replicas. Falls back to this card and its head. */
+  fleet?: readonly SparkSnapshot[];
   /** Breakdown inputs (see `vramContextFor`); null keeps the plain VRAM bar. */
   vramContext?: VramBreakdownContext | null;
   temperatureUnit: Unit;
@@ -151,12 +159,17 @@ function SparkCardImpl({
   const liveHead = usableHead(headSpark);
   const headLlmList = Array.isArray(liveHead?.metrics.llm) ? liveHead.metrics.llm : [];
   const headLlm = headLlmList.find((l) => l.available) ?? null;
+  const known = fleet ?? [spark, ...(headSpark ? [headSpark] : [])];
+  // Data-parallel: this card's lane fronts several replicas (summed figures), or this unit is one of them.
+  const replicas = llm?.router?.aggregated ? replicaRows(llm, spark, known) : [];
+  const replicaOf = role === "worker" || !llm ? findReplicaOf(spark, known) : null;
   if (role === "worker") {
     // Prefer the head's live model; fall back to the configured / mirrored worker label.
     const label = headLlm?.modelId || spark.workerLabel?.trim() || spark.workerDerivedLabel?.trim() || null;
     modelEyebrowRight = headLlm ? formatCtx(headLlm.contextLength) : null;
     modelText = label ?? (headName ? "No model on head" : "Worker");
     modelTitle = headName ? `${label ?? "No model"} · worker of ${headName}` : `${label ?? "Distributed"} · LLM worker`;
+    if (replicaOf) modelTitle = `${label ?? "Model"} · data-parallel replica behind ${replicaOf.owner.name}`;
   } else if (llm) {
     // The engine name lives in the tooltip; the row itself is just model + context.
     const engine = backendLabel(llm.backend) ?? llm.backend ?? "LLM";
@@ -289,7 +302,37 @@ function SparkCardImpl({
             </div>
           </div>
           {showLauncher ? <ModelLauncher spark={spark} onOpen={onSelect} busy={loadingHint} /> : null}
-          {role === "worker" ? (
+          {replicaOf ? (
+            <div className="ov-tps" title={`Data-parallel replica behind ${replicaOf.owner.name}'s router (${replicaOf.row.url})`}>
+              <div>
+                <div className="eyebrow">Decode · replica</div>
+                <div className="big-num ov-tps__num">
+                  {replicaOf.row.generationTps != null ? replicaOf.row.generationTps.toFixed(1) : "—"}
+                  <small>tok/s</small>
+                </div>
+              </div>
+              <div>
+                <div className="eyebrow">Running</div>
+                <div className="big-num ov-tps__num">
+                  {replicaOf.row.requestsRunning != null ? Math.round(replicaOf.row.requestsRunning) : "—"}
+                  <small>
+                    {replicaOf.row.share != null ? `${Math.round(replicaOf.row.share * 100)}% routed` : "req"}
+                  </small>
+                </div>
+              </div>
+            </div>
+          ) : null}
+          {replicaOf ? (
+            <div className="ov-launch__hint ov-replica-of">
+              {!replicaOf.row.healthy ? <span className="text-danger">Unhealthy · </span> : null}
+              Replica {replicaOf.rows.indexOf(replicaOf.row) + 1} of {replicaOf.rows.length} behind{" "}
+              <AppLink href={idToPath(replicaOf.owner.id)} onNavigate={() => onSelect?.(replicaOf.owner.id)}>
+                {replicaOf.owner.name}
+              </AppLink>
+              {" · fleet "}
+              {replicaOf.llm.generationTps.toFixed(1)} tok/s
+            </div>
+          ) : role === "worker" ? (
             <div className="ov-launch ov-launch--worker">
               <div className="eyebrow">Worker of</div>
               {headSpark ? (
@@ -333,6 +376,19 @@ function SparkCardImpl({
                   <div className="big-num ov-tps__num">{Math.round(llm.prefillTps).toLocaleString()}<small>tok/s</small></div>
                 )}
               </div>
+            </div>
+          ) : null}
+          {showTps && replicas.length > 1 ? (
+            <div className="ov-replicas" title="Data-parallel: figures above are summed across every replica behind this router">
+              <span className="eyebrow">{replicas.length} replicas{llm?.router?.complete === false ? " · partial" : ""}</span>
+              {replicas.map((r) => (
+                <span key={r.url} className={`ov-replica ${r.healthy ? "" : "is-down"}`} title={`${r.url}${r.share != null ? ` · ${Math.round(r.share * 100)}% of routed requests` : ""}`}>
+                  <i className={`sdot ${r.healthy && r.scraped ? "" : "sdot--off"}`} aria-hidden />
+                  {replicaName(r)}{" "}
+                  <b className="mono">{r.generationTps != null ? r.generationTps.toFixed(0) : "—"}</b>
+                  <small> tok/s · {r.requestsRunning != null ? Math.round(r.requestsRunning) : "—"} run</small>
+                </span>
+              ))}
             </div>
           ) : null}
           {chips}

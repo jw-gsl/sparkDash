@@ -1126,3 +1126,38 @@
   flex-wrap: wrap;
   gap: 6px;
 }
+
+/* ─── Data-parallel replicas (LLM panel) ─────────────── */
+.sp-replicas {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 4px 0 10px;
+  font-size: 12px;
+}
+.sp-replicas__head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 12px;
+}
+.sp-replicas__table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.sp-replicas__table th {
+  text-align: left;
+  font-weight: 500;
+  color: var(--color-muted);
+  padding: 3px 6px 3px 0;
+  border-bottom: 1px solid var(--color-border);
+}
+.sp-replicas__table td {
+  padding: 4px 6px 4px 0;
+  white-space: nowrap;
+}
+.sp-replicas__table th:not(:first-child),
+.sp-replicas__table td:not(:first-child) {
+  text-align: right;
+}

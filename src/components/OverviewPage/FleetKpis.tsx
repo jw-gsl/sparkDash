@@ -132,6 +132,13 @@ export function FleetKpis({
           label="Fleet decode"
           value={totals.decodeTps.toFixed(1)}
           unit="tok/s"
+          right={
+            totals.replicas > 1 ? (
+              <span className="ov-delta mono" title="Data-parallel: summed across every engine replica behind the router">
+                {totals.replicas} replicas
+              </span>
+            ) : undefined
+          }
           trend={trends.decode}
           color="var(--color-accent)"
         />

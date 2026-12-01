@@ -8,6 +8,7 @@ import { LLM_PROBE_TIMEOUT_MS } from "../config.js";
 import { classifyHostScope } from "../validate.js";
 import { llmProbeHost } from "./llmHost.js";
 import { openSshLlmTunnel } from "./llmTunnel.js";
+import { RouterFanout } from "./routerFanout.js";
 
 const FAIL_RESET_THRESHOLD = 3;
 /** Direct failures in a row before the probe tries an SSH tunnel to the unit's loopback. */
@@ -197,6 +198,8 @@ export class LlmProbe {
      * @type {"server_info" | "prometheus" | null}
      */
     this._sglangTokenSource = null;
+    /** Data-parallel prefix router in front of several vLLM replicas (see routerFanout.js). */
+    this._router = new RouterFanout();
   }
 
   /**
@@ -425,6 +428,7 @@ export class LlmProbe {
     this.lastIterSum = null;
     this._sglangStickyTps = null;
     this._sglangLoadGenTps = null;
+    this._router?.reset();
   }
 
   /** Note auth from an HTTP status on an unauthenticated probe request. */
@@ -869,9 +873,17 @@ export class LlmProbe {
       this.backendType === "sglang";
     if (wantsPrometheus) {
       try {
-        const metricsRes = await this._fetch(`${this.baseUrl}/metrics`);
-        if (metricsRes.ok) {
-          const txt = await metricsRes.text();
+        // Behind a DP prefix router the router's own /metrics is ONE replica;
+        // scrape every replica and sum instead. Direct path only: through an
+        // SSH tunnel the replica addresses are not reachable from here.
+        let txt = null;
+        if (!this._tunnel && (this.backendType == null || this.backendType === "vllm")) {
+          await this._router.refresh(this.baseUrl, (url, ms) => this._fetch(url, ms));
+          txt = await this._router.scrape((url, ms) => this._fetch(url, ms));
+        }
+        const metricsRes = txt != null ? null : await this._fetch(`${this.baseUrl}/metrics`);
+        if (txt != null || metricsRes.ok) {
+          if (txt == null) txt = await metricsRes.text();
           if (
             this.backendType === "ds4" ||
             LlmProbe._metricsLookLikeDs4(txt)
@@ -1515,9 +1527,10 @@ export class LlmProbe {
 
     this.requestsWaiting = this._getVllmMetric(txt, "num_requests_waiting");
     // Older vLLM (V0 engine) names the same gauge gpu_cache_usage_perc.
+    // A fraction per engine: average across engines/replicas, never sum.
     this.kvCacheUsage =
-      this._getVllmMetric(txt, "kv_cache_usage_perc") ??
-      this._getVllmMetric(txt, "gpu_cache_usage_perc");
+      this._getPromMetricMean(txt, "vllm:kv_cache_usage_perc") ??
+      this._getPromMetricMean(txt, "vllm:gpu_cache_usage_perc");
     this._applyVllmKvPool(txt);
     this.preemptionsTotal = this._getVllmMetric(txt, "num_preemptions_total");
 
@@ -2151,6 +2164,28 @@ export class LlmProbe {
     return found ? sum : null;
   }
 
+  /**
+   * Mean of every Prometheus series matching `name` (fraction gauges across engines).
+   * @param {string} body
+   * @param {string} name
+   * @returns {number | null}
+   */
+  _getPromMetricMean(body, name) {
+    const esc = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const re = new RegExp(`^${esc}(?:\\{[^}]*\\})?\\s+([\\d.eE+-]+)\\s*$`, "gm");
+    let sum = 0;
+    let n = 0;
+    let m;
+    while ((m = re.exec(body)) !== null) {
+      const v = parseFloat(m[1]);
+      if (Number.isFinite(v)) {
+        sum += v;
+        n += 1;
+      }
+    }
+    return n ? sum / n : null;
+  }
+
   _getVllmMetric(body, name) {
     return this._getPromMetric(body, `vllm:${name}`);
   }
@@ -2407,6 +2442,7 @@ export class LlmProbe {
       e2eP95Seconds: this.e2eP95Seconds,
       itlP95Seconds: this.itlP95Seconds,
       mtpAcceptanceRate: this.mtpAcceptanceRate,
+      router: this.backendType === "vllm" && !this._tunnel ? this._router.snapshot() : null,
       posture: this._buildPosture(),
       error: this.error,
     };

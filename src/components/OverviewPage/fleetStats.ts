@@ -1,10 +1,13 @@
 import type { SparkSnapshot } from "../../api/types";
+import { replicaRows } from "../../shared/routerReplicas";
 
 export interface FleetTotals {
   total: number;
   online: number;
-  /** Sum of generation tok/s across every available LLM endpoint. */
+  /** Sum of generation tok/s across every available LLM endpoint (DP replicas counted once, via their router). */
   decodeTps: number;
+  /** Engine replicas behind data-parallel routers (0 when none). */
+  replicas: number;
   /** Sum of GPU power draw (W) across online units. */
   powerW: number;
   /** Unified memory / VRAM in use (MB) across online units. */
@@ -15,7 +18,26 @@ export interface FleetTotals {
 
 /** Aggregate live fleet numbers from one snapshot list (pure). */
 export function computeFleetTotals(sparks: readonly SparkSnapshot[]): FleetTotals {
-  const t: FleetTotals = { total: sparks.length, online: 0, decodeTps: 0, powerW: 0, memUsedMb: 0, memTotalMb: 0 };
+  const t: FleetTotals = { total: sparks.length, online: 0, decodeTps: 0, replicas: 0, powerW: 0, memUsedMb: 0, memTotalMb: 0 };
+  // A router lane already sums its replicas: skip any replica that is also monitored directly.
+  const covered = new Set<string>();
+  for (const s of sparks) {
+    if (!s.online || !Array.isArray(s.metrics?.llm)) continue;
+    for (const llm of s.metrics.llm) {
+      if (!llm.available || !llm.router?.aggregated) continue;
+      for (const r of replicaRows(llm, s, sparks)) {
+        t.replicas += 1;
+        const port = (() => {
+          try {
+            return Number(new URL(r.url).port) || null;
+          } catch {
+            return null;
+          }
+        })();
+        if (r.spark && port != null) covered.add(`${r.spark.id}:${port}`);
+      }
+    }
+  }
   for (const s of sparks) {
     const total = s.metrics?.gpu?.vram?.total || s.metrics?.unifiedMemory?.total || 0;
     t.memTotalMb += total;
@@ -24,7 +46,10 @@ export function computeFleetTotals(sparks: readonly SparkSnapshot[]): FleetTotal
     t.powerW += s.metrics?.gpu?.power?.draw ?? 0;
     t.memUsedMb += s.metrics?.gpu?.vram?.used ?? s.metrics?.unifiedMemory?.used ?? 0;
     if (Array.isArray(s.metrics?.llm)) {
-      for (const llm of s.metrics.llm) if (llm.available) t.decodeTps += llm.generationTps || 0;
+      for (const llm of s.metrics.llm) {
+        if (!llm.available || (!llm.router?.aggregated && covered.has(`${s.id}:${llm.port}`))) continue;
+        t.decodeTps += llm.generationTps || 0;
+      }
     }
   }
   return t;

@@ -466,6 +466,31 @@
   font-weight: 600;
   color: var(--color-text);
 }
+/* Data-parallel replicas under the head's decode figures */
+.ov .ov-replicas {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  font-size: 12px;
+  color: var(--color-muted);
+}
+.ov .ov-replica {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.ov .ov-replica b {
+  color: var(--color-text-strong);
+  font-weight: 600;
+}
+.ov .ov-replica.is-down {
+  color: var(--color-danger);
+}
+.ov .ov-replica-of {
+  font-size: 12px;
+}
 .ov .ov-launch__hint {
   max-width: 28ch;
   font-size: 12px;
@@ -863,4 +888,122 @@
 .ov .ov-help:hover,
 .ov .ov-help:focus-visible {
   opacity: 1;
+}
+
+/* ─── Reorderable / collapsible Overview blocks ───────── */
+.ov .ov-blocks {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 14px;
+  align-items: stretch;
+  min-width: 0;
+}
+.ov .ov-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.ov .ov-block--wide {
+  grid-column: 1 / -1;
+}
+.ov .ov-block__body {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.ov .ov-block__body > * {
+  flex: 1 1 auto;
+}
+.ov .ov-block__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 22px;
+}
+.ov .ov-block__title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px;
+  margin-left: -4px;
+  border: 0;
+  background: none;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--color-muted);
+  cursor: pointer;
+}
+.ov .ov-block__title:hover {
+  color: var(--color-text-strong);
+}
+.ov .ov-block__title:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 1px;
+}
+.ov .ov-block__grip {
+  opacity: 0.55;
+}
+.ov .ov-block:hover .ov-block__grip,
+.ov .ov-block__grip:focus-visible {
+  opacity: 1;
+}
+/* Collapsed: a slim bar keeps the block's place so it can still be dragged and reopened. */
+.ov .ov-block.is-collapsed {
+  align-self: start;
+}
+.ov .ov-block.is-collapsed .ov-block__head {
+  padding: 6px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg, 10px);
+  background: var(--color-surface);
+}
+/* Self-titled cards: controls float as a small pill on the card's top edge. */
+.ov .ov-block--float {
+  position: relative;
+}
+.ov .ov-block--float .ov-block__head {
+  position: absolute;
+  top: -11px;
+  right: 14px;
+  z-index: 2;
+  min-height: 0;
+  gap: 2px;
+  padding: 0 2px;
+  border: 1px solid var(--color-border);
+  border-radius: 999px;
+  background: var(--color-surface);
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+.ov .ov-block--float:hover .ov-block__head,
+.ov .ov-block--float:focus-within .ov-block__head {
+  opacity: 1;
+}
+@media (hover: none) {
+  .ov .ov-block--float .ov-block__head {
+    opacity: 1;
+  }
+}
+.ov .ov-block--float .ov-block__label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+.ov .ov-block--float .ov-block__title {
+  margin-left: 0;
+  padding: 3px 5px;
+}
+.ov .ov-block--float .ov-block__grip {
+  opacity: 1;
+  min-height: 0;
+  padding: 3px 5px;
 }

@@ -19,6 +19,7 @@ import { RocePanel } from "./RocePanel";
 import { UnifiedMemoryPanel } from "./UnifiedMemoryPanel";
 import "../../styles/spark.css";
 import { vramContextFor } from "../../shared/vramBreakdown";
+import { replicaRows } from "../../shared/routerReplicas";
 
 interface SparkPageProps {
   spark: SparkSnapshot;
@@ -154,6 +155,7 @@ export function SparkPage({
         shareImage={benchShareImage}
         onRemovePort={canRemove ? handleRemovePort : undefined}
         className={className}
+        replicas={llmMetrics?.router?.aggregated ? replicaRows(llmMetrics, spark, fleet ?? [spark]) : undefined}
       />
     );
   };
