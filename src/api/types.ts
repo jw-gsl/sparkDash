@@ -486,6 +486,8 @@ export interface LlmRouterBackend {
   /** Whether this poll read the replica's own /metrics. */
   scraped: boolean;
   generationTps: number | null;
+  /** Live prefill tok/s on this replica (engine-step surplus over decode). */
+  prefillTps?: number | null;
   requestsRunning: number | null;
   requestsWaiting: number | null;
   kvCacheUsage: number | null;

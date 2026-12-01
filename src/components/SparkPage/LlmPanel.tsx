@@ -887,7 +887,7 @@ export function LlmPanel({
             <div className="sp-replicas" aria-label="Data-parallel replicas">
               <div className="sp-replicas__head">
                 <span className="eyebrow">
-                  Data-parallel · {replicas.length} replicas
+                  Data-parallel · {replicas.length} replicas · figures above are the fleet total
                   {llm?.router?.complete === false ? " · some replicas not answering" : ""}
                 </span>
                 <span className="text-muted" title="Figures above are summed across every replica. Prefix hits = requests routed to a replica that already held the prompt prefix.">
@@ -901,6 +901,7 @@ export function LlmPanel({
                   <tr>
                     <th>Replica</th>
                     <th>Decode</th>
+                    <th>Prefill</th>
                     <th>Run / wait</th>
                     <th>KV</th>
                     <th>Routed</th>
@@ -913,6 +914,7 @@ export function LlmPanel({
                         <i className={`sdot ${r.healthy && r.scraped ? "" : "sdot--off"}`} aria-hidden /> {r.spark?.name ?? r.host ?? r.url}
                       </td>
                       <td>{r.generationTps != null ? `${r.generationTps.toFixed(1)} tok/s` : "—"}</td>
+                      <td>{r.prefillTps != null ? `${Math.round(r.prefillTps).toLocaleString()} tok/s` : "—"}</td>
                       <td>
                         {r.requestsRunning != null ? Math.round(r.requestsRunning) : "—"} / {r.requestsWaiting != null ? Math.round(r.requestsWaiting) : "—"}
                       </td>

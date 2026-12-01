@@ -125,7 +125,11 @@ function SparkCardImpl({
   const comfy = spark.comfyMonitoring ? spark.metrics?.comfy : undefined;
   const hermes = spark.hermes;
 
-  const roleText = role === "head" ? "head" : role === "worker" ? "worker" : "standalone";
+  const known = fleet ?? [spark, ...(headSpark ? [headSpark] : [])];
+  // Data-parallel: this card's lane fronts several replicas (summed figures), or this unit is one of them.
+  const replicas = llm?.router?.aggregated ? replicaRows(llm, spark, known) : [];
+  const replicaOf = role === "worker" || !llm ? findReplicaOf(spark, known) : null;
+  const roleText = replicaOf ? "replica" : role === "head" ? "head" : role === "worker" ? "worker" : "standalone";
   const roleTitle =
     role === "head"
       ? "Cluster head Spark"
@@ -159,10 +163,6 @@ function SparkCardImpl({
   const liveHead = usableHead(headSpark);
   const headLlmList = Array.isArray(liveHead?.metrics.llm) ? liveHead.metrics.llm : [];
   const headLlm = headLlmList.find((l) => l.available) ?? null;
-  const known = fleet ?? [spark, ...(headSpark ? [headSpark] : [])];
-  // Data-parallel: this card's lane fronts several replicas (summed figures), or this unit is one of them.
-  const replicas = llm?.router?.aggregated ? replicaRows(llm, spark, known) : [];
-  const replicaOf = role === "worker" || !llm ? findReplicaOf(spark, known) : null;
   if (role === "worker") {
     // Prefer the head's live model; fall back to the configured / mirrored worker label.
     const label = headLlm?.modelId || spark.workerLabel?.trim() || spark.workerDerivedLabel?.trim() || null;
@@ -186,13 +186,39 @@ function SparkCardImpl({
   const showLauncher = role !== "worker" && !llm && spark.llmMonitoring !== false && spark.platform !== "windows";
 
   const showTps = role !== "worker" && !!llm;
-  const llmChip = llm
-    ? llm.requestsRunning != null
-      ? `${llm.requestsRunning} running · ${llm.requestsWaiting ?? 0} queued`
-      : llm.slotsTotal > 0
-        ? `${llm.slotsActive}/${llm.slotsTotal} slots`
-        : null
-    : null;
+  // Data-parallel (one engine per box behind a router): every card shows its own box.
+  // Tensor-parallel (one engine across boxes): the head shows the engine, workers point at it.
+  const ownRow = replicas.find((r) => r.spark?.id === spark.id) ?? null;
+  const dp = replicas.length > 1 && llm
+    ? { isOwner: true, owner: spark, rows: replicas, row: ownRow, fleetTps: llm.generationTps, complete: llm.router?.complete !== false }
+    : replicaOf
+      ? { isOwner: false, owner: replicaOf.owner, rows: replicaOf.rows, row: replicaOf.row, fleetTps: replicaOf.llm.generationTps, complete: replicaOf.llm.router?.complete !== false }
+      : null;
+  const box: { decode: number | null; prefill: number | null; prefillLive: boolean; running: number | null; waiting: number | null; title?: string } | null =
+    dp?.row
+      ? {
+          decode: dp.row.generationTps,
+          prefill: dp.row.prefillTps ?? null,
+          prefillLive: false,
+          running: dp.row.requestsRunning,
+          waiting: dp.row.requestsWaiting,
+          title: `This box's replica (${dp.row.url}). Fleet decode on the KPI row is the total across all replicas.`,
+        }
+      : showTps && llm
+        ? {
+            decode: llm.generationTps,
+            prefill: llm.prefillTps,
+            prefillLive: llm.prefillActive === true && llm.prefillTps <= 0,
+            running: llm.requestsRunning ?? null,
+            waiting: llm.requestsWaiting ?? null,
+            title: dp ? "Router total: this box is not one of its replicas" : undefined,
+          }
+        : null;
+  const llmChip = box && box.running != null
+    ? `${Math.round(box.running)} running · ${Math.round(box.waiting ?? 0)} queued`
+    : llm && llm.slotsTotal > 0
+      ? `${llm.slotsActive}/${llm.slotsTotal} slots`
+      : null;
 
   const chips = (
     <div className="ov-chips">
@@ -241,7 +267,7 @@ function SparkCardImpl({
             spark.name
           )}
         </h3>
-        <Tag className="tag--role" tone={role === "head" ? "acc" : "neutral"} title={roleTitle}>{roleText}</Tag>
+        <Tag className="tag--role" tone={role === "head" ? "acc" : "neutral"} title={replicaOf ? `Data-parallel replica behind ${replicaOf.owner.name}'s router` : roleTitle}>{roleText}</Tag>
         {spark.lanIp ? <span className="ov-sc__ip mono">{spark.lanIp}</span> : null}
       </div>
 
@@ -302,35 +328,40 @@ function SparkCardImpl({
             </div>
           </div>
           {showLauncher ? <ModelLauncher spark={spark} onOpen={onSelect} busy={loadingHint} /> : null}
-          {replicaOf ? (
-            <div className="ov-tps" title={`Data-parallel replica behind ${replicaOf.owner.name}'s router (${replicaOf.row.url})`}>
+          {box ? (
+            <div className="ov-tps" title={box.title}>
               <div>
-                <div className="eyebrow">Decode · replica</div>
-                <div className="big-num ov-tps__num">
-                  {replicaOf.row.generationTps != null ? replicaOf.row.generationTps.toFixed(1) : "—"}
-                  <small>tok/s</small>
-                </div>
+                <div className="eyebrow">Decode</div>
+                <div className="big-num ov-tps__num">{box.decode != null ? box.decode.toFixed(1) : "—"}<small>tok/s</small></div>
               </div>
               <div>
-                <div className="eyebrow">Running</div>
-                <div className="big-num ov-tps__num">
-                  {replicaOf.row.requestsRunning != null ? Math.round(replicaOf.row.requestsRunning) : "—"}
-                  <small>
-                    {replicaOf.row.share != null ? `${Math.round(replicaOf.row.share * 100)}% routed` : "req"}
-                  </small>
-                </div>
+                <div className="eyebrow">Prefill</div>
+                {box.prefillLive ? (
+                  <div className="big-num ov-tps__num ov-tps__num--live" title="A prompt is being processed. The engine reports its speed only when the request finishes.">
+                    <span className="ov-tps__dots" aria-hidden />
+                    <small>prefilling</small>
+                  </div>
+                ) : (
+                  <div className="big-num ov-tps__num">{box.prefill != null ? Math.round(box.prefill).toLocaleString() : "—"}<small>tok/s</small></div>
+                )}
               </div>
             </div>
           ) : null}
-          {replicaOf ? (
-            <div className="ov-launch__hint ov-replica-of">
-              {!replicaOf.row.healthy ? <span className="text-danger">Unhealthy · </span> : null}
-              Replica {replicaOf.rows.indexOf(replicaOf.row) + 1} of {replicaOf.rows.length} behind{" "}
-              <AppLink href={idToPath(replicaOf.owner.id)} onNavigate={() => onSelect?.(replicaOf.owner.id)}>
-                {replicaOf.owner.name}
-              </AppLink>
-              {" · fleet "}
-              {replicaOf.llm.generationTps.toFixed(1)} tok/s
+          {dp ? (
+            <div className="ov-launch__hint ov-replica-of" title={dp.rows.map((r) => `${replicaName(r)}: ${r.generationTps?.toFixed(1) ?? "—"} tok/s · ${r.share != null ? Math.round(r.share * 100) : "—"}% routed`).join("\n")}>
+              {dp.row && !dp.row.healthy ? <span className="text-danger">Unhealthy · </span> : null}
+              {dp.isOwner ? "Router" : "Replica"} · {dp.rows.length} replicas
+              {!dp.isOwner ? (
+                <>
+                  {" behind "}
+                  <AppLink href={idToPath(dp.owner.id)} onNavigate={() => onSelect?.(dp.owner.id)}>
+                    {dp.owner.name}
+                  </AppLink>
+                </>
+              ) : null}
+              {dp.row?.share != null ? ` · ${Math.round(dp.row.share * 100)}% routed here` : ""}
+              {` · fleet ${dp.fleetTps.toFixed(1)} tok/s`}
+              {dp.complete ? "" : " · some replicas not answering"}
             </div>
           ) : role === "worker" ? (
             <div className="ov-launch ov-launch--worker">
@@ -357,38 +388,6 @@ function SparkCardImpl({
                       : "Head is offline"
                     : "Pick its head in Edit Spark to see the model here"}
               </div>
-            </div>
-          ) : null}
-          {showTps && llm ? (
-            <div className="ov-tps">
-              <div>
-                <div className="eyebrow">Decode</div>
-                <div className="big-num ov-tps__num">{llm.generationTps.toFixed(1)}<small>tok/s</small></div>
-              </div>
-              <div>
-                <div className="eyebrow">Prefill</div>
-                {llm.prefillActive && llm.prefillTps <= 0 ? (
-                  <div className="big-num ov-tps__num ov-tps__num--live" title="A prompt is being processed. The engine reports its speed only when the request finishes.">
-                    <span className="ov-tps__dots" aria-hidden />
-                    <small>prefilling</small>
-                  </div>
-                ) : (
-                  <div className="big-num ov-tps__num">{Math.round(llm.prefillTps).toLocaleString()}<small>tok/s</small></div>
-                )}
-              </div>
-            </div>
-          ) : null}
-          {showTps && replicas.length > 1 ? (
-            <div className="ov-replicas" title="Data-parallel: figures above are summed across every replica behind this router">
-              <span className="eyebrow">{replicas.length} replicas{llm?.router?.complete === false ? " · partial" : ""}</span>
-              {replicas.map((r) => (
-                <span key={r.url} className={`ov-replica ${r.healthy ? "" : "is-down"}`} title={`${r.url}${r.share != null ? ` · ${Math.round(r.share * 100)}% of routed requests` : ""}`}>
-                  <i className={`sdot ${r.healthy && r.scraped ? "" : "sdot--off"}`} aria-hidden />
-                  {replicaName(r)}{" "}
-                  <b className="mono">{r.generationTps != null ? r.generationTps.toFixed(0) : "—"}</b>
-                  <small> tok/s · {r.requestsRunning != null ? Math.round(r.requestsRunning) : "—"} run</small>
-                </span>
-              ))}
             </div>
           ) : null}
           {chips}

@@ -104,11 +104,14 @@ function promValue(txt, name) {
  */
 export function replicaFigures(txt) {
   const gen = promValue(txt, "vllm:generation_tokens_total");
+  const iter = promValue(txt, "vllm:iteration_tokens_total_sum");
   const running = promValue(txt, "vllm:num_requests_running");
   const waiting = promValue(txt, "vllm:num_requests_waiting");
   const kv = promValue(txt, "vllm:kv_cache_usage_perc") ?? promValue(txt, "vllm:gpu_cache_usage_perc");
   return {
     generationTokens: gen ? gen.sum : null,
+    /** Engine-step tokens (prefill + decode); the surplus over generation is prefill. */
+    iterationTokens: iter ? iter.sum : null,
     requestsRunning: running ? running.sum : null,
     requestsWaiting: waiting ? waiting.sum : null,
     kvCacheUsage: kv ? kv.sum / kv.n : null,
@@ -123,7 +126,7 @@ export class RouterFanout {
     /** @type {ReturnType<typeof parseRouterStats>} */
     this.stats = null;
     this.checkedAt = -Infinity;
-    /** @type {Map<string, { txt: string, at: number, gen: number | null, genAt: number, tps: number, figures: ReturnType<typeof replicaFigures> }>} */
+    /** @type {Map<string, { txt: string, at: number, gen: number | null, iter: number | null, genAt: number, tps: number, prefillTps: number | null, figures: ReturnType<typeof replicaFigures> }>} */
     this.replicas = new Map();
     /** Whether the last metrics body covered every backend (false = some served from cache). */
     this.complete = false;
@@ -193,12 +196,30 @@ export class RouterFanout {
         fresh += 1;
         const figures = replicaFigures(txt);
         let tps = 0;
+        let prefillTps = null;
+        const dt = prev ? (now - prev.genAt) / 1000 : 0;
         if (prev && prev.gen != null && figures.generationTokens != null) {
-          const dt = (now - prev.genAt) / 1000;
           const d = figures.generationTokens - prev.gen;
-          if (dt > 0 && dt < 30 && d >= 0) tps = Math.round((d / dt) * 100) / 100;
+          if (dt > 0 && dt < 30 && d >= 0) {
+            tps = Math.round((d / dt) * 100) / 100;
+            if (prev.iter != null && figures.iterationTokens != null) {
+              const surplus = figures.iterationTokens - prev.iter - d;
+              // A small surplus next to decode is speculative-decode bookkeeping, not prefill.
+              const noise = d > 0 && surplus > 0 && surplus < d * 0.5;
+              prefillTps = surplus > 0 && !noise ? Math.round(surplus / dt) : 0;
+            }
+          }
         }
-        this.replicas.set(b.url, { txt, at: now, gen: figures.generationTokens, genAt: now, tps, figures });
+        this.replicas.set(b.url, {
+          txt,
+          at: now,
+          gen: figures.generationTokens,
+          iter: figures.iterationTokens,
+          genAt: now,
+          tps,
+          prefillTps,
+          figures,
+        });
         parts.push(txt);
       } else if (prev && now - prev.at < REPLICA_FORGET_MS) {
         parts.push(countersOnly(prev.txt));
@@ -231,6 +252,7 @@ export class RouterFanout {
           cachedPrefixes: b.cachedPrefixes,
           scraped: live,
           generationTps: live ? r.tps : null,
+          prefillTps: live ? r.prefillTps : null,
           requestsRunning: live ? r.figures.requestsRunning : null,
           requestsWaiting: live ? r.figures.requestsWaiting : null,
           kvCacheUsage: live ? r.figures.kvCacheUsage : null,
