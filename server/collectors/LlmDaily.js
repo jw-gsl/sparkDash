@@ -50,6 +50,19 @@ function ingest(day, field, value) {
   return true;
 }
 
+const DAY_FIELDS = ["decode", "prefill", "cachedPrefill", "uncachedPrefill"];
+
+function mergeDays(a, b) {
+  const out = { ...emptyDay(), ...a };
+  for (const f of DAY_FIELDS) {
+    out[`${f}Max`] = Math.max(a[`${f}Max`] || 0, b[`${f}Max`] || 0);
+    out[`${f}Sum`] = round2((a[`${f}Sum`] || 0) + (b[`${f}Sum`] || 0));
+    out[`${f}N`] = (a[`${f}N`] || 0) + (b[`${f}N`] || 0);
+  }
+  out.hasSplit = Boolean(a.hasSplit || b.hasSplit);
+  return out;
+}
+
 function avg(sum, n) {
   if (!n) return null;
   return round2(sum / n);
@@ -168,6 +181,34 @@ export class LlmDailyStore {
     this._data[key] = pruneSeries(this._data[key]);
     this._dirty = true;
     this._scheduleFlush();
+  }
+
+  /**
+   * Carry a series over when an LLM endpoint moves port (model relaunched on a
+   * new port, auto-follow, or a manual port edit). Days from `fromPort` are
+   * merged into `toPort` — max of maxes, summed sums/counts — so a day the
+   * model spent on both ports keeps one honest average.
+   * @param {string} sparkId
+   * @param {number} fromPort
+   * @param {number} toPort
+   * @returns {boolean} true when anything moved
+   */
+  renamePort(sparkId, fromPort, toPort) {
+    if (!sparkId || !Number.isInteger(fromPort) || !Number.isInteger(toPort)) return false;
+    if (fromPort === toPort) return false;
+    const fromKey = seriesKey(sparkId, fromPort);
+    const src = this._data[fromKey];
+    if (!src || Object.keys(src).length === 0) return false;
+    const toKey = seriesKey(sparkId, toPort);
+    const dst = this._data[toKey] || {};
+    for (const [date, day] of Object.entries(src)) {
+      dst[date] = dst[date] ? mergeDays(dst[date], day) : { ...emptyDay(), ...day };
+    }
+    this._data[toKey] = pruneSeries(dst);
+    delete this._data[fromKey];
+    this._dirty = true;
+    this._scheduleFlush();
+    return true;
   }
 
   /**

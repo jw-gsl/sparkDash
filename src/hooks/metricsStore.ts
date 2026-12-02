@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from "react";
 import type { SparkSnapshot } from "../api/types";
 import { TimedRingBuffer, type TimedSample } from "./ringBuffer";
+import { detectLlmPortRename } from "../shared/llmPortRename.js";
 
 /**
  * Central metrics history store (idea #8b).
@@ -37,6 +38,10 @@ const historyValues = new Map<string, readonly number[]>();
 /** Cached last-N views — refreshed whenever the full series is replaced. */
 const historyTails = new Map<string, readonly number[]>();
 const sparkMap = new Map<string, SparkSnapshot>();
+/** Last llmPorts seen per spark — to spot a port rename between frames. */
+const lastLlmPorts = new Map<string, readonly number[]>();
+/** Last auto-follow event applied per spark (llmDiscovery.followed.at). */
+const lastFollowAt = new Map<string, number>();
 const listeners = new Set<() => void>();
 
 const EMPTY: readonly number[] = Object.freeze([] as number[]);
@@ -89,6 +94,10 @@ function pushHistory(key: string, value: number, at: number) {
   if (last && at === last.at) ring.replaceLast({ at, value });
   else ring.push({ at, value });
   ring.pruneBefore(at - HISTORY_HOURS * 3_600_000);
+  publishSeries(key, ring);
+}
+
+function publishSeries(key: string, ring: TimedRingBuffer) {
   const samples = ring.toArray();
   historySamples.set(key, samples);
   historyValues.set(key, samples.map((sample) => sample.value));
@@ -122,15 +131,49 @@ export function backfillHistory(sparkId: string, metric: string, older: readonly
   notify();
 }
 
+function dropSeries(key: string) {
+  history.delete(key);
+  historySamples.delete(key);
+  historyValues.delete(key);
+  historyTails.delete(key);
+}
+
+/**
+ * Move every `${sparkId}:llm:${from}.*` series to `:llm:${to}.*` so tok/s
+ * charts keep their history when the model moves port (auto-follow or a
+ * manual edit). If the new port already has samples, both are merged in time
+ * order.
+ */
+function renameLlmPortSeries(sparkId: string, from: number, to: number) {
+  const fromPrefix = `${sparkId}:llm:${from}.`;
+  const toPrefix = `${sparkId}:llm:${to}.`;
+  for (const key of [...history.keys()]) {
+    if (!key.startsWith(fromPrefix)) continue;
+    const src = history.get(key)!;
+    const dstKey = toPrefix + key.slice(fromPrefix.length);
+    const dst = history.get(dstKey);
+    let ring = src;
+    if (dst) {
+      // Where both ports have a sample for the same frame, keep the new
+      // port's (the old one was down and reported 0).
+      const dstSamples = dst.toArray();
+      const dstTimes = new Set(dstSamples.map((x) => x.at));
+      const merged = [...src.toArray().filter((x) => !dstTimes.has(x.at)), ...dstSamples].sort(
+        (a, b) => a.at - b.at
+      );
+      ring = new TimedRingBuffer(HISTORY_MAX);
+      for (const sample of merged) ring.push(sample);
+    }
+    dropSeries(key);
+    history.set(dstKey, ring);
+    publishSeries(dstKey, ring);
+  }
+}
+
 function removeHistoryForSpark(sparkId: string) {
   const prefix = `${sparkId}:`;
   for (const key of history.keys()) {
-    if (key.startsWith(prefix)) {
-      history.delete(key);
-      historySamples.delete(key);
-      historyValues.delete(key);
-      historyTails.delete(key);
-    }
+    if (key.startsWith(prefix)) dropSeries(key);
   }
 }
 
@@ -141,6 +184,26 @@ export function ingestSnapshots(sparks: SparkSnapshot[], at = Date.now()): void 
   for (const s of sparks) {
     alive.add(s.id);
     sparkMap.set(s.id, s);
+    const prevPorts = lastLlmPorts.get(s.id);
+    const nextPorts = s.llmPorts ?? [];
+    const followed = s.llmDiscovery?.followed ?? null;
+    if (prevPorts) {
+      // A one-for-one swap in the port list (manual edit, Switch, auto-follow).
+      const rename = detectLlmPortRename(prevPorts, nextPorts);
+      if (rename) renameLlmPortSeries(s.id, rename.from, rename.to);
+      // Auto-follow after lane discovery already showed the new port as an
+      // extra panel: the list went [old] → [old, new] → [new], which is not a
+      // swap, so use the server's follow event instead.
+      const seen = lastFollowAt.get(s.id);
+      if (followed && seen !== undefined && followed.at > seen) {
+        if (!rename || rename.from !== followed.from || rename.to !== followed.to) {
+          renameLlmPortSeries(s.id, followed.from, followed.to);
+        }
+      }
+    }
+    lastLlmPorts.set(s.id, nextPorts);
+    // First frame records the current event without replaying it.
+    lastFollowAt.set(s.id, followed?.at ?? lastFollowAt.get(s.id) ?? 0);
     if (!s.online) continue; // don't record zero-samples for offline hosts
     const m = s.metrics;
     if (m.gpu) {
@@ -205,6 +268,8 @@ export function ingestSnapshots(sparks: SparkSnapshot[], at = Date.now()): void 
   for (const id of [...sparkMap.keys()]) {
     if (!alive.has(id)) {
       sparkMap.delete(id);
+      lastLlmPorts.delete(id);
+      lastFollowAt.delete(id);
       removeHistoryForSpark(id);
     }
   }
@@ -294,4 +359,6 @@ export function _resetStore(): void {
   historyValues.clear();
   historyTails.clear();
   sparkMap.clear();
+  lastLlmPorts.clear();
+  lastFollowAt.clear();
 }

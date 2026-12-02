@@ -44,6 +44,7 @@ import { InferenceActivityStore } from "./collectors/InferenceActivity.js";
 import { llmProbeHost } from "./collectors/llmHost.js";
 import { onceClose, resolveLlmHttpTarget } from "./collectors/llmTunnel.js";
 import { formatLlmBaseUrl, parseLlmTargetInput } from "../src/shared/llmTarget.js";
+import { detectLlmPortRename } from "../src/shared/llmPortRename.js";
 import { llmDaily } from "./collectors/LlmDaily.js";
 import {
   createLlmTokenRuntime,
@@ -437,9 +438,51 @@ function startMonitor(spark) {
       registry.setLlmApiKey(sparkId, port, apiKey);
       forceBroadcast();
     },
+    // Auto-follow: a model relaunched on a new port. Swap the dead port for
+    // the new one in place so API key + history carry over.
+    onLlmPortFollow: (id, fromPort, toPort) => {
+      const current = registry.getSpark(id);
+      if (!current) return;
+      const ports = Array.isArray(current.llmPorts) ? current.llmPorts : [];
+      if (!ports.includes(fromPort) || ports.includes(toPort)) return;
+      applyLlmPorts(id, ports.map((p) => (p === fromPort ? toPort : p)));
+      forceBroadcast();
+    },
   });
   monitors.set(spark.id, monitor);
   monitor.start();
+}
+
+/**
+ * Carry per-port state across an LLM port rename: daily tok/s rollups move
+ * to the new port (API keys are moved by the registry itself).
+ */
+function migrateLlmPortState(id, prevPorts, nextPorts) {
+  const rename = detectLlmPortRename(prevPorts, nextPorts);
+  if (rename) llmDaily.renamePort(id, rename.from, rename.to);
+  return rename;
+}
+
+/**
+ * Replace a Spark's LLM ports (hot): persist, move API key + daily history
+ * on a rename, then update the running monitor.
+ * @returns {object} updated public spark
+ */
+function applyLlmPorts(id, nextPorts) {
+  const spark = registry.getSpark(id);
+  if (!spark) throw new Error(`Spark ${id} not found`);
+  const prevPorts = Array.isArray(spark.llmPorts) ? [...spark.llmPorts] : [];
+  const updated = registry.updateSpark(id, { llmPorts: nextPorts });
+  registry.syncLlmApiKeysToPorts(id, prevPorts, updated.llmPorts);
+  migrateLlmPortState(id, prevPorts, updated.llmPorts);
+  const withSecrets = registry.getSpark(id);
+  const monitor = monitors.get(id);
+  if (monitor) {
+    monitor.updateConfig(withSecrets);
+  } else {
+    startMonitor(withSecrets);
+  }
+  return updated;
 }
 
 // ─── Stop and remove monitor for a Spark ─────────────────
@@ -685,7 +728,9 @@ app.patch("/api/sparks/:id", (req, res) => {
     // sparks.json writes. patchSpark() arms the reconcile on the llmPorts
     // own-property (any shape — [] and the legacy scalar are applied by the
     // normalizer too) and syncs against the post-normalize ports.
-    const { spark } = registry.patchSpark(req.params.id, body);
+    const prevLlmPorts = registry.getSpark(req.params.id)?.llmPorts ?? [];
+    const { spark, llmPortsSynced } = registry.patchSpark(req.params.id, body);
+    if (llmPortsSynced) migrateLlmPortState(req.params.id, prevLlmPorts, spark.llmPorts);
     // Restart monitor so collectors pick up host/auth/isLocal changes
     stopMonitor(req.params.id);
     startMonitor(spark);
@@ -1174,16 +1219,7 @@ app.put("/api/sparks/:id/llm-ports", (req, res) => {
       return res.status(400).json({ error: "llmPorts must contain at least one valid port 1–65535" });
     }
 
-    const prevPorts = Array.isArray(spark.llmPorts) ? [...spark.llmPorts] : [];
-    const updated = registry.updateSpark(req.params.id, { llmPorts: unique });
-    registry.syncLlmApiKeysToPorts(req.params.id, prevPorts, unique);
-    const withSecrets = registry.getSpark(req.params.id);
-    const monitor = monitors.get(req.params.id);
-    if (monitor) {
-      monitor.updateConfig(withSecrets);
-    } else {
-      startMonitor(withSecrets);
-    }
+    const updated = applyLlmPorts(req.params.id, unique);
     res.json({
       success: true,
       llmPorts: updated.llmPorts,
@@ -1191,6 +1227,45 @@ app.put("/api/sparks/:id/llm-ports", (req, res) => {
     });
   } catch (err) {
     res.status(400).json({ error: err.message });
+  }
+});
+
+// Toggle LLM port auto-follow (hot — no monitor restart)
+app.put("/api/sparks/:id/llm-auto-follow", (req, res) => {
+  try {
+    const spark = registry.getSpark(req.params.id);
+    if (!spark) return res.status(404).json({ error: "Spark not found" });
+    if (typeof req.body?.enabled !== "boolean") {
+      return res.status(400).json({ error: "enabled must be a boolean" });
+    }
+    registry.updateSpark(req.params.id, { llmPortAutoFollow: req.body.enabled });
+    const withSecrets = registry.getSpark(req.params.id);
+    monitors.get(req.params.id)?.updateConfig(withSecrets);
+    forceBroadcast();
+    res.json({ success: true, llmPortAutoFollow: withSecrets.llmPortAutoFollow });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+/**
+ * Scan the Spark for LLM servers on unconfigured ports (Find button).
+ * Reports only — switching is the caller's choice (PUT llm-ports).
+ */
+app.post("/api/sparks/:id/llm-ports/discover", async (req, res) => {
+  try {
+    const spark = registry.getSpark(req.params.id);
+    if (!spark) return res.status(404).json({ error: "Spark not found" });
+    const monitor = monitors.get(req.params.id);
+    if (!monitor) return res.status(409).json({ error: "Spark is not being monitored" });
+    if (!monitor._llmMonitoringEnabled()) {
+      return res.status(409).json({ error: "LLM monitoring is off for this Spark" });
+    }
+    const discovery = await monitor.runLlmDiscovery({ reason: "manual" });
+    forceBroadcast();
+    res.json({ success: true, discovery });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
 });
 
@@ -1206,17 +1281,8 @@ app.put("/api/sparks/:id/llm-port", (req, res) => {
       return res.status(400).json({ error: "llmPort must be an integer 1–65535" });
     }
 
-    const prevPorts = Array.isArray(spark.llmPorts) ? [...spark.llmPorts] : [];
     // Replace the ports list with just this single port
-    const updated = registry.updateSpark(req.params.id, { llmPorts: [n] });
-    registry.syncLlmApiKeysToPorts(req.params.id, prevPorts, [n]);
-    const withSecrets = registry.getSpark(req.params.id);
-    const monitor = monitors.get(req.params.id);
-    if (monitor) {
-      monitor.updateConfig(withSecrets);
-    } else {
-      startMonitor(withSecrets);
-    }
+    const updated = applyLlmPorts(req.params.id, [n]);
     res.json({
       success: true,
       llmPort: n,

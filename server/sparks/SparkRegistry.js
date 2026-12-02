@@ -486,7 +486,9 @@ export class SparkRegistry {
     const key = existing[String(from)];
     if (!key) return;
     delete existing[String(from)];
-    existing[String(to)] = key;
+    // A key already stored for the destination was saved or adopted for that
+    // engine (e.g. lane discovery's fleet key) — it wins over the old port's.
+    if (!existing[String(to)]) existing[String(to)] = key;
     const nextKeys = new Map(this._llmApiKeys);
     nextKeys.set(id, existing);
     this._saveSecrets(this._passwords, nextKeys);
@@ -648,6 +650,11 @@ export class SparkRegistry {
        */
       llmMonitoring:
         role === "worker" ? false : role === "head" ? true : config.llmMonitoring !== false,
+      /**
+       * When a configured LLM port stops answering, scan the Spark and move to
+       * the model's new port if exactly one new LLM server appeared (default true).
+       */
+      llmPortAutoFollow: config.llmPortAutoFollow !== false,
       /**
        * Probe local ComfyUI and show the ComfyUI card (default false; all roles).
        */

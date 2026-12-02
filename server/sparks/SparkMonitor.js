@@ -10,6 +10,7 @@ import { HermesProbe } from "../collectors/HermesProbe.js";
 import { TailscaleProbe } from "../collectors/TailscaleProbe.js";
 import { llmDaily } from "../collectors/LlmDaily.js";
 import { HealthEvaluator } from "../health/HealthEvaluator.js";
+import { discoverLlmPorts } from "../collectors/LlmPortDiscovery.js";
 import { sshExec } from "../collectors/ssh.js";
 import {
   POLL_INTERVAL_STORAGE,
@@ -166,6 +167,19 @@ async function fetchLlmProbeStatus(host, port, apiKey) {
   }
 }
 
+/** A configured LLM port must be unreachable this long before discovery runs. */
+export const LLM_DOWN_GRACE_MS = 20_000;
+/** Re-scan cadence while a configured port stays down. */
+export const LLM_DOWN_RESCAN_MS = 45_000;
+/** Baseline scan cadence while every configured port is healthy (auto-follow on). */
+export const LLM_BASELINE_INTERVAL_MS = 5 * 60_000;
+/**
+ * An LLM port first seen this recently before the configured port went down
+ * still counts as "the new one" (blue/green: the new model came up on its
+ * port shortly before the old one was stopped).
+ */
+export const LLM_FRESH_WINDOW_MS = 30 * 60_000;
+
 /**
  * SparkMonitor — one per Spark. Owns collectors + rate state + poll loop.
  * Exposes snapshot() for WebSocket pushed payload.
@@ -196,11 +210,42 @@ const HEALTH_LABELS = {
 export class SparkMonitor {
   /**
    * @param {object} spark
-   * @param {{ onWolMac?: (sparkId: string, mac: string) => void, onHermesChange?: () => void, resolveHeadModelId?: ((headId: string) => string | null), pollIntervalMs?: number }} [options]
+   * @param {{
+   *   onWolMac?: (sparkId: string, mac: string) => void,
+   *   onHermesChange?: () => void,
+   *   resolveHeadModelId?: ((headId: string) => string | null),
+   *   pollIntervalMs?: number,
+   *   onLlmPortFollow?: (sparkId: string, fromPort: number, toPort: number) => void,
+   *   discoverLlmPorts?: typeof discoverLlmPorts,
+   *   now?: () => number,
+   * }} [options]
    *   pollIntervalMs: Settings → Poll interval; drives the fast collector timers.
    */
   constructor(spark, options = {}) {
     this.spark = spark;
+    this._onLlmPortFollow =
+      typeof options.onLlmPortFollow === "function" ? options.onLlmPortFollow : null;
+    this._discoverLlmPorts =
+      typeof options.discoverLlmPorts === "function" ? options.discoverLlmPorts : discoverLlmPorts;
+    this._now = typeof options.now === "function" ? options.now : () => Date.now();
+    // LLM port discovery / auto-follow state (see _afterLlmPoll).
+    /** @type {Map<number, number>} configured port → first time seen unreachable */
+    this._llmDownSince = new Map();
+    /** @type {Map<number, number>} unconfigured LLM port → first time seen while healthy */
+    this._llmKnownOtherPorts = new Map();
+    this._llmBaselineAt = 0;
+    this._llmLastDownScanAt = 0;
+    /** @type {Promise<object> | null} */
+    this._llmDiscoveryInflight = null;
+    this._llmDiscovery = {
+      status: "idle",
+      reason: null,
+      checkedAt: null,
+      method: null,
+      candidates: [],
+      followed: null,
+      error: null,
+    };
     this._onWolMac = typeof options.onWolMac === "function" ? options.onWolMac : null;
     this._onHermesChange =
       typeof options.onHermesChange === "function" ? options.onHermesChange : null;
@@ -395,6 +440,10 @@ export class SparkMonitor {
       this._metrics.residentModels = [];
       delete this._lastSuccess.residentModels;
     }
+    for (const port of [...this._llmDownSince.keys()]) {
+      if (!cfgPorts.includes(port)) this._llmDownSince.delete(port);
+    }
+    for (const port of cfgPorts) this._llmKnownOtherPorts.delete(port);
 
     // ComfyUI probe — create / update / clear
     if (this._comfyMonitoringEnabled()) {
@@ -638,6 +687,170 @@ export class SparkMonitor {
       if (!ports.has(port)) this._llmLastActiveAt.delete(port);
     }
     return stamped;
+  }
+
+  /** Auto-follow a model to its new port (default on). */
+  _llmPortAutoFollow(spark = this.spark) {
+    return spark?.llmPortAutoFollow !== false;
+  }
+
+  /**
+   * After each LLM poll: track which configured ports are unreachable and
+   * decide whether to scan the Spark for LLM servers.
+   *  - a port down for LLM_DOWN_GRACE_MS → scan (every LLM_DOWN_RESCAN_MS)
+   *    and auto-follow when the answer is unambiguous;
+   *  - all ports healthy + auto-follow on → slow baseline scan, so later we
+   *    can tell a newly started model apart from an LLM that was already
+   *    running on another port.
+   */
+  _afterLlmPoll() {
+    const now = this._now();
+    const down = [];
+    // Configured ports only: auto-discovered lanes are display-only and are
+    // pruned by _pruneDiscovered when they stop answering.
+    for (const port of this._llmPorts()) {
+      const probe = this.llmProbes.get(port);
+      if (typeof probe?.isUnreachable === "function" && probe.isUnreachable()) {
+        if (!this._llmDownSince.has(port)) this._llmDownSince.set(port, now);
+        if (now - this._llmDownSince.get(port) >= LLM_DOWN_GRACE_MS) down.push(port);
+      } else {
+        this._llmDownSince.delete(port);
+      }
+    }
+    if (!this.online || this._llmDiscoveryInflight) return;
+    if (down.length > 0) {
+      if (now - this._llmLastDownScanAt >= LLM_DOWN_RESCAN_MS) {
+        this._llmLastDownScanAt = now;
+        void this.runLlmDiscovery({ reason: "down", downPorts: down }).catch(() => {});
+      }
+      return;
+    }
+    if (this._llmDownSince.size > 0) return; // still inside the grace window
+    // Everything answers again — suggestions from an outage are stale.
+    if (this._llmDiscovery.reason === "down" && this._llmDiscovery.candidates.length > 0) {
+      this._llmDiscovery = { ...this._llmDiscovery, candidates: [] };
+    }
+    if (this._llmPortAutoFollow() && now - this._llmBaselineAt >= LLM_BASELINE_INTERVAL_MS) {
+      this._llmBaselineAt = now;
+      void this.runLlmDiscovery({ reason: "baseline" }).catch(() => {});
+    }
+  }
+
+  /**
+   * Scan this Spark for LLM servers on ports that are not configured.
+   * reason "down" may auto-follow; "baseline" only records what is already
+   * running; "manual" (Find button) only reports.
+   * @param {{ reason?: "down" | "baseline" | "manual", downPorts?: number[] }} [opts]
+   */
+  async runLlmDiscovery(opts = {}) {
+    if (this._llmDiscoveryInflight) return this._llmDiscoveryInflight;
+    const reason = opts.reason || "manual";
+    const run = this._runLlmDiscovery(reason, opts.downPorts || []);
+    this._llmDiscoveryInflight = run;
+    try {
+      return await run;
+    } finally {
+      this._llmDiscoveryInflight = null;
+    }
+  }
+
+  async _runLlmDiscovery(reason, downPorts) {
+    if (!this._llmMonitoringEnabled()) {
+      return this._llmDiscovery;
+    }
+    const spark = this.spark;
+    const configured = this._llmPorts();
+    const exclude = [...configured];
+    if (this._comfyMonitoringEnabled()) exclude.push(this._comfyPort());
+    // Verify candidates with the dead port's key: the relaunched model
+    // usually keeps the same --api-key, and the key moves with the follow.
+    const keys = spark?.llmApiKeys || {};
+    const keyPort = downPorts[0] ?? configured[0];
+    const apiKey = keyPort != null ? keys[String(keyPort)] ?? null : null;
+
+    if (reason !== "baseline") {
+      this._llmDiscovery = { ...this._llmDiscovery, status: "scanning", reason };
+    }
+    let result;
+    try {
+      result = await this._discoverLlmPorts(spark, { excludePorts: exclude, apiKey });
+    } catch (err) {
+      if (this.spark !== spark) return this._llmDiscovery;
+      this._llmDiscovery = {
+        ...this._llmDiscovery,
+        status: "idle",
+        reason,
+        checkedAt: this._now(),
+        error: err instanceof Error ? err.message : String(err),
+      };
+      return this._llmDiscovery;
+    }
+    // Config changed mid-scan (port edited, monitor restarted) — the answer
+    // was computed against stale ports, drop it.
+    if (this.spark !== spark || this._stopped) return this._llmDiscovery;
+
+    const now = this._now();
+    const candidates = Array.isArray(result?.candidates) ? result.candidates : [];
+
+    if (reason === "baseline") {
+      const next = new Map();
+      for (const c of candidates) {
+        next.set(c.port, this._llmKnownOtherPorts.get(c.port) ?? now);
+      }
+      this._llmKnownOtherPorts = next;
+      return this._llmDiscovery;
+    }
+
+    let followed = this._llmDiscovery.followed;
+    let followedPort = null;
+    if (reason === "down") {
+      const pick = this._pickFollowTarget(downPorts, candidates);
+      if (pick && this._onLlmPortFollow) {
+        const from = downPorts[0];
+        try {
+          this._onLlmPortFollow(spark.id, from, pick.port);
+          followed = { from, to: pick.port, modelId: pick.modelId ?? null, at: now };
+          followedPort = pick.port;
+          console.log(
+            `[SparkMonitor] ${spark.id} LLM moved :${from} -> :${pick.port}${pick.modelId ? ` (${pick.modelId})` : ""}`
+          );
+        } catch (err) {
+          console.error(`[SparkMonitor] ${spark.id} LLM port follow failed:`, err.message);
+        }
+      }
+    }
+
+    // A followed port is now configured — do not keep offering it.
+    const shown = candidates.filter((c) => c.port !== followedPort);
+    this._llmDiscovery = {
+      status: "idle",
+      reason,
+      checkedAt: now,
+      method: result?.method ?? null,
+      candidates: shown,
+      followed,
+      error: null,
+    };
+    return this._llmDiscovery;
+  }
+
+  /**
+   * Unambiguous follow target or null. Needs: auto-follow on, exactly one
+   * configured port down, and exactly one usable LLM candidate that is new —
+   * not seen before, or first seen shortly before the port went down. A
+   * candidate still answering 401 with the old key is never followed.
+   * @param {number[]} downPorts
+   * @param {{ port: number, auth?: boolean, modelId?: string|null }[]} candidates
+   */
+  _pickFollowTarget(downPorts, candidates) {
+    if (!this._llmPortAutoFollow() || downPorts.length !== 1) return null;
+    const usable = candidates.filter((c) => !c.auth);
+    const downAt = this._llmDownSince.get(downPorts[0]) ?? this._now();
+    const fresh = usable.filter((c) => {
+      const firstSeen = this._llmKnownOtherPorts.get(c.port);
+      return firstSeen == null || downAt - firstSeen <= LLM_FRESH_WINDOW_MS;
+    });
+    return fresh.length === 1 ? fresh[0] : null;
   }
 
   /** Returns array of LLM ports from spark config. */
@@ -906,6 +1119,8 @@ export class SparkMonitor {
       // Include auto-discovered lanes (probe map is the truth for zipping
       // with metrics.llm); config ports keep their order first.
       llmPorts: Array.from(this.llmProbes.keys()),
+      llmPortAutoFollow: this._llmPortAutoFollow(),
+      llmDiscovery: this._llmDiscovery,
       llmApiKeyPorts: Array.isArray(this.spark.llmApiKeyPorts)
         ? this.spark.llmApiKeyPorts
         : Object.keys(this.spark.llmApiKeys || {})
@@ -1349,6 +1564,7 @@ export class SparkMonitor {
               if (port != null) llmDaily.record(this.spark.id, port, result[i]);
             }
           }
+          this._afterLlmPoll();
           break;
         case "comfy":
           this._metrics.comfy = result;

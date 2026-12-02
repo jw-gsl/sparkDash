@@ -154,6 +154,8 @@ export function SparkPage({
         hasApiKey={Boolean(spark.llmApiKeyPorts?.includes(port))}
         shareImage={benchShareImage}
         onRemovePort={canRemove ? handleRemovePort : undefined}
+        autoFollow={spark.llmPortAutoFollow !== false}
+        discovery={spark.llmDiscovery ?? null}
         className={className}
         replicas={llmMetrics?.router?.aggregated ? replicaRows(llmMetrics, spark, fleet ?? [spark]) : undefined}
       />

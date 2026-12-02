@@ -2,8 +2,14 @@ import { benchId } from "../../constants";
 import type { ReplicaRow } from "../../shared/routerReplicas";
 import { BenchIcon } from "../bench/BenchIcon";
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
-import type { LlmMetrics, LlmBenchTarget } from "../../api/types";
-import { setLlmApiKey, updateLlmPort, updateLlmPorts } from "../../api/client";
+import type { LlmMetrics, LlmBenchTarget, LlmDiscovery, LlmPortCandidate } from "../../api/types";
+import {
+  discoverLlmPorts,
+  setLlmApiKey,
+  setLlmAutoFollow,
+  updateLlmPort,
+  updateLlmPorts,
+} from "../../api/client";
 import { TrendLine } from "../ui/TrendLine";
 import { Panel } from "../ui/Panel";
 import { Tag, type TagTone } from "../ui/Tag";
@@ -41,9 +47,49 @@ interface LlmPanelProps {
   /** Show "Copy image" in the benchmark dialogs (Settings, off by default). */
   shareImage?: boolean;
   onRemovePort?: (port: number) => void;
+  /** Follow the model to a new port automatically (default true) */
+  autoFollow?: boolean;
+  /** Latest port scan for this Spark */
+  discovery?: LlmDiscovery | null;
   className?: string;
   /** Data-parallel replicas behind this lane's router, matched to Sparks. */
   replicas?: ReplicaRow[];
+}
+
+/** How long the "followed from :port" note stays on the panel. */
+const FOLLOW_NOTE_MS = 30 * 60_000;
+
+function LlmPortCandidateList({
+  candidates,
+  actionLabel,
+  busyPort,
+  onPick,
+}: {
+  candidates: LlmPortCandidate[];
+  actionLabel: string;
+  busyPort: number | null;
+  onPick: (port: number) => void;
+}) {
+  return (
+    <div className="sp-stack sp-stack--tight">
+      {candidates.map((c) => (
+        <div key={c.port} className="sp-row">
+          <span className="mono sp-nowrap">:{c.port}</span>
+          <span className="sp-muted sp-clip" style={{ flex: 1 }} title={c.modelId ?? undefined}>
+            {c.auth ? "API key required" : c.modelId ?? c.backend ?? "LLM server"}
+          </span>
+          <button
+            type="button"
+            onClick={() => onPick(c.port)}
+            disabled={busyPort !== null}
+            className="btn btn--sm"
+          >
+            {busyPort === c.port ? "…" : actionLabel}
+          </button>
+        </div>
+      ))}
+    </div>
+  );
 }
 
 const VLLM_METRIC_INFO = {
@@ -379,6 +425,8 @@ export function LlmPanel({
   hasApiKey = false,
   shareImage = false,
   onRemovePort,
+  autoFollow = true,
+  discovery = null,
   className,
   replicas = [],
 }: LlmPanelProps) {
@@ -411,6 +459,12 @@ export function LlmPanel({
   const [saveError, setSaveError] = useState<string | null>(null);
   const [engineInfoOpen, setEngineInfoOpen] = useState(false);
   const [openBench, setOpenBench] = useState<BenchKind | null>(null);
+  const [scanning, setScanning] = useState(false);
+  const [scanResult, setScanResult] = useState<LlmDiscovery | null>(null);
+  const [scanError, setScanError] = useState<string | null>(null);
+  const [switchingPort, setSwitchingPort] = useState<number | null>(null);
+  const [switchError, setSwitchError] = useState<string | null>(null);
+  const [autoFollowSaving, setAutoFollowSaving] = useState(false);
   const [remoteTarget, setRemoteTarget] = useState<LlmBenchTarget | null>(null);
   const launchLocal = useCallback((kind: BenchKind) => {
     setRemoteTarget(null);
@@ -467,6 +521,8 @@ export function LlmPanel({
       setPortDraft(String(llmPort));
       setApiKeyDraft("");
       setClearApiKey(false);
+      setScanResult(null);
+      setScanError(null);
     }
   }, [llmPort, showSettings]);
 
@@ -480,6 +536,75 @@ export function LlmPanel({
   const portInvalid = portDraft.trim() !== "" && parsedPort === null;
   const apiKeyDirty = apiKeyDraft.trim() !== "" || clearApiKey;
   const settingsDirty = portDirty || apiKeyDirty;
+
+  /**
+   * Rename this panel's port in place so sibling ports (and their keys)
+   * survive. The server treats it as a rename: API key, daily rollups and
+   * live tok/s history all move to the new port.
+   */
+  const replacePort = async (nextPort: number) => {
+    const currentPorts =
+      Array.isArray(llmPorts) && llmPorts.length > 0 ? llmPorts : [llmPort];
+    if (currentPorts.length > 1) {
+      await updateLlmPorts(
+        sparkId,
+        currentPorts.map((p) => (p === llmPort ? nextPort : p))
+      );
+    } else {
+      await updateLlmPort(sparkId, nextPort);
+    }
+  };
+
+  const handleSwitchPort = async (nextPort: number) => {
+    setSwitchingPort(nextPort);
+    setSwitchError(null);
+    try {
+      await replacePort(nextPort);
+    } catch (err) {
+      setSwitchError(err instanceof Error ? err.message : "Failed to switch port");
+    } finally {
+      setSwitchingPort(null);
+    }
+  };
+
+  const handleScan = async () => {
+    setScanning(true);
+    setScanError(null);
+    try {
+      const res = await discoverLlmPorts(sparkId);
+      setScanResult(res.discovery);
+    } catch (err) {
+      setScanError(err instanceof Error ? err.message : "Port scan failed");
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const handleAutoFollow = async (enabled: boolean) => {
+    setAutoFollowSaving(true);
+    setSaveError(null);
+    try {
+      await setLlmAutoFollow(sparkId, enabled);
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : "Failed to save auto-follow");
+    } finally {
+      setAutoFollowSaving(false);
+    }
+  };
+
+  const configuredPorts = Array.isArray(llmPorts) && llmPorts.length > 0 ? llmPorts : [llmPort];
+  const liveCandidates = (discovery?.candidates ?? []).filter(
+    (c) => !configuredPorts.includes(c.port)
+  );
+  const scanCandidates = (scanResult?.candidates ?? []).filter(
+    (c) => !configuredPorts.includes(c.port)
+  );
+  const followNote =
+    discovery?.followed &&
+    discovery.followed.to === llmPort &&
+    Date.now() - discovery.followed.at < FOLLOW_NOTE_MS
+      ? discovery.followed
+      : null;
 
   const handleSaveSettings = async () => {
     if (parsedPort === null) {
@@ -501,13 +626,7 @@ export function LlmPanel({
           setSaving(false);
           return;
         }
-        // Rename this panel's port in-place so sibling ports (and their keys) survive
-        if (currentPorts.length > 1) {
-          const next = currentPorts.map((p) => (p === llmPort ? parsedPort : p));
-          await updateLlmPorts(sparkId, next);
-        } else {
-          await updateLlmPort(sparkId, parsedPort);
-        }
+        await replacePort(parsedPort);
       }
       const keyPort = parsedPort;
       if (clearApiKey) {
@@ -595,8 +714,15 @@ export function LlmPanel({
                   via SSH
                 </Tag>
               )}
-              <Tag tone="info" title={`Backend: ${backend}`}>
-                {backend} · :{llmPort}
+              <Tag
+                tone="info"
+                title={
+                  followNote
+                    ? `Backend: ${backend}. Moved automatically from :${followNote.from}`
+                    : `Backend: ${backend}`
+                }
+              >
+                {backend} · {followNote ? `:${followNote.from} → ` : ""}:{llmPort}
               </Tag>
             </>
           )}
@@ -685,6 +811,51 @@ export function LlmPanel({
               TensorFold :8888
             </button>
           </div>
+          <div className="sp-stack sp-stack--tight">
+            <div className="sp-row">
+              <span className="eyebrow">Find LLM servers on this Spark</span>
+              <button
+                type="button"
+                onClick={() => void handleScan()}
+                disabled={scanning || saving}
+                className="btn btn--sm"
+              >
+                {scanning ? "Scanning…" : "Find ports"}
+              </button>
+            </div>
+            {scanError && <p className="sp-error">{scanError}</p>}
+            {scanResult && !scanning && (
+              scanCandidates.length > 0 ? (
+                <LlmPortCandidateList
+                  candidates={scanCandidates}
+                  actionLabel="Use"
+                  busyPort={null}
+                  onPick={(port) => {
+                    setPortDraft(String(port));
+                    setSaveError(null);
+                  }}
+                />
+              ) : (
+                <p className="sp-hint">
+                  {scanResult.error
+                    ? `Scan failed: ${scanResult.error}`
+                    : "No other LLM servers found."}
+                </p>
+              )
+            )}
+          </div>
+          <label className="sp-check">
+            <input
+              type="checkbox"
+              checked={autoFollow}
+              disabled={autoFollowSaving}
+              onChange={(e) => void handleAutoFollow(e.target.checked)}
+            />
+            <span>
+              Follow the model to a new port. When this port stops answering and one new LLM
+              server shows up on the Spark, switch to it. History carries over.
+            </span>
+          </label>
           <label className="sp-field">
             <span className="eyebrow">API key (optional)</span>
             <input
@@ -759,6 +930,23 @@ export function LlmPanel({
                 : `No model loaded on :${llmPort}`}
             </p>
           </div>
+          {llm?.posture?.auth !== "protected" && liveCandidates.length > 0 && (
+            <div className="sp-stack sp-stack--tight">
+              <p className="sp-hint">LLM servers found on other ports:</p>
+              <LlmPortCandidateList
+                candidates={liveCandidates}
+                actionLabel="Switch"
+                busyPort={switchingPort}
+                onPick={(port) => void handleSwitchPort(port)}
+              />
+              {switchError && <p className="sp-error">{switchError}</p>}
+            </div>
+          )}
+          {llm?.posture?.auth !== "protected" &&
+            liveCandidates.length === 0 &&
+            discovery?.status === "scanning" && (
+              <p className="sp-hint">Looking for the model on other ports…</p>
+            )}
           <LlmLaunchers
             sparkId={sparkId}
             llmPort={llmPort}

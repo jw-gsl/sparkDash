@@ -44,6 +44,8 @@ export interface SparkConfig {
   llmPort?: number;
   /** HTTP ports for LLM servers on this Spark (default [8888]) */
   llmPorts?: number[];
+  /** Follow a model to its new port when the configured one dies (default true) */
+  llmPortAutoFollow?: boolean;
   /**
    * Ports that have an encrypted LLM API key stored server-side.
    * The key itself is never returned by the API.
@@ -392,6 +394,28 @@ export interface UnifiedMemoryMetrics {
 }
 
 // ─── LLM metrics ─────────────────────────────────────────
+/** An LLM server found on an unconfigured port. */
+export interface LlmPortCandidate {
+  port: number;
+  modelId: string | null;
+  /** owned_by from /v1/models, or "llama.cpp" */
+  backend: string | null;
+  /** Answered 401/403 — needs an API key the dashboard does not have */
+  auth: boolean;
+}
+
+export interface LlmDiscovery {
+  status: "idle" | "scanning";
+  reason: "down" | "baseline" | "manual" | null;
+  checkedAt: number | null;
+  /** sockets = read the socket table; common-ports = fallback HTTP sweep */
+  method: "sockets" | "common-ports" | null;
+  candidates: LlmPortCandidate[];
+  /** Last automatic move, if any */
+  followed: { from: number; to: number; modelId: string | null; at: number } | null;
+  error: string | null;
+}
+
 export interface LlmMetrics {
   /** The LLM port this snapshot came from — lets the UI match panels to probes by port, not array position. */
   port?: number;
@@ -688,6 +712,10 @@ export interface SparkSnapshot {
   llmPort: number;
   /** All LLM server ports configured for this Spark */
   llmPorts: number[];
+  /** Follow a model to its new port when the configured one dies (default true) */
+  llmPortAutoFollow?: boolean;
+  /** Latest LLM port scan (auto when a port goes down, or the Find button) */
+  llmDiscovery?: LlmDiscovery;
   /** Ports with a stored LLM API key (key itself never exposed) */
   llmApiKeyPorts?: number[];
   /** Whether ComfyUI is probed (opt-in; all roles) */

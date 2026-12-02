@@ -19,6 +19,7 @@ import type {
   LlmLauncherInput,
   LlmMetrics,
   LlmDailyResponse,
+  LlmDiscovery,
   Settings,
   ShowcaseListResponse,
   ShowcaseSessionState,
@@ -484,6 +485,24 @@ export function removeLlmPort(
 ): Promise<{ success: boolean; llmPorts: number[] }> {
   return apiFetch(`/api/sparks/${id}/llm-ports/${port}`, {
     method: "DELETE",
+  });
+}
+
+/** Scan the Spark for LLM servers on unconfigured ports (report only). */
+export function discoverLlmPorts(
+  id: string
+): Promise<{ success: boolean; discovery: LlmDiscovery }> {
+  return apiFetch(`/api/sparks/${id}/llm-ports/discover`, { method: "POST" });
+}
+
+/** Turn LLM port auto-follow on or off for a Spark (hot update). */
+export function setLlmAutoFollow(
+  id: string,
+  enabled: boolean
+): Promise<{ success: boolean; llmPortAutoFollow: boolean }> {
+  return apiFetch(`/api/sparks/${id}/llm-auto-follow`, {
+    method: "PUT",
+    body: JSON.stringify({ enabled }),
   });
 }
 

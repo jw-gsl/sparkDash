@@ -184,6 +184,8 @@ export class LlmProbe {
     this.mtpAcceptanceRate = null;
 
     this._consecutiveFailures = 0;
+    /** Epoch ms of the first failure since the last success; null while healthy. */
+    this._failingSince = null;
     this._lastDetectAt = 0;
     /** @type {{ value: number, liveUntil: number } | null} */
     this._sglangStickyTps = null;
@@ -262,6 +264,7 @@ export class LlmProbe {
       this._resetDetection();
       this._lastDetectAt = 0;
       this._consecutiveFailures = 0;
+      this._failingSince = null;
     }
   }
 
@@ -371,8 +374,21 @@ export class LlmProbe {
     this.baseUrl = this._directBase;
   }
 
+  /**
+   * True once the endpoint has stopped answering at all: it has been failing
+   * since `_failingSince` AND detection found nothing (no 2xx/401/403 on
+   * /slots or /v1/models). A protected (401) or erroring-but-alive server is
+   * not unreachable, so port discovery never hops away from it. Uses the
+   * failing-since time rather than the failure counter because opening or
+   * dropping the SSH tunnel resets the counter.
+   */
+  isUnreachable() {
+    return this.serverIsOpenAI === null && this._failingSince != null;
+  }
+
   _noteSuccess() {
     this._consecutiveFailures = 0;
+    this._failingSince = null;
     if (this._tunnel) this._tunnelBackoffMs = TUNNEL_RETRY_MIN_MS;
     this.error = null;
   }
@@ -381,6 +397,7 @@ export class LlmProbe {
     this.models = [];
     this.error = message;
     this._consecutiveFailures += 1;
+    if (this._failingSince == null) this._failingSince = Date.now();
     if (this._consecutiveFailures >= FAIL_RESET_THRESHOLD) {
       this._resetDetection();
     }

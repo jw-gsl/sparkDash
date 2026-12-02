@@ -57,3 +57,23 @@ test("LlmDailyStore: skips unavailable probes", () => {
   assert.equal(days[0].decodeMax, 0);
   assert.equal(days[0].decodeAvg, null);
 });
+
+test("LlmDailyStore: renamePort carries history and merges overlapping days", () => {
+  const store = tmpStore();
+  const d1 = new Date("2026-08-15T12:00:00.000Z");
+  const d2 = new Date("2026-08-16T12:00:00.000Z");
+  store.record("spark-a", 8000, { available: true, generationTps: 10, prefillTps: 100 }, d1);
+  store.record("spark-a", 8000, { available: true, generationTps: 20, prefillTps: 0 }, d2);
+  // New port already served a little on day 2 before the rename landed.
+  store.record("spark-a", 8001, { available: true, generationTps: 50, prefillTps: 0 }, d2);
+
+  assert.equal(store.renamePort("spark-a", 8000, 8001), true);
+  const { days } = store.getSeries("spark-a", 8001, { days: 2, now: d2 });
+  assert.equal(days[0].decodeMax, 10);
+  assert.equal(days[0].prefillMax, 100);
+  assert.equal(days[1].decodeMax, 50);
+  assert.equal(days[1].decodeAvg, 35); // (20 + 50) / 2
+  const old = store.getSeries("spark-a", 8000, { days: 2, now: d2 });
+  assert.ok(old.days.every((d) => d.decodeMax === 0));
+  assert.equal(store.renamePort("spark-a", 8000, 8001), false); // nothing left
+});
