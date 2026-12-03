@@ -8,7 +8,7 @@ import {
 } from "../SparkMonitor.js";
 
 // Never started (no timers / I/O). Probes and discovery are faked; a clock is injected.
-function setup({ ports = [8000], autoFollow, candidates = [], keys } = {}) {
+function setup({ ports = [8000], autoFollow, candidates = [], keys, isLocal, lanePort = null } = {}) {
   let now = 1_000_000;
   const follows = [];
   const scans = [];
@@ -23,9 +23,11 @@ function setup({ ports = [8000], autoFollow, candidates = [], keys } = {}) {
       llmPorts: ports,
       ...(autoFollow === undefined ? {} : { llmPortAutoFollow: autoFollow }),
       ...(keys ? { llmApiKeys: keys } : {}),
+      ...(isLocal ? { isLocal: true } : {}),
     },
     {
       now: () => now,
+      readLanePort: () => lanePort,
       onLlmPortFollow: (id, from, to) => follows.push({ id, from, to }),
       discoverLlmPorts: async (spark, opts) => {
         scans.push(opts);
@@ -134,6 +136,28 @@ test("ambiguous, protected, or opted-out cases only suggest", async () => {
     await t.settle();
     assert.equal(t.follows.length, 0, JSON.stringify(opts));
     assert.ok(t.mon.snapshot().llmDiscovery.candidates.length > 0);
+  }
+});
+
+test("data-parallel swap: the env-file lane port settles router vs replica", async () => {
+  const both = [cand(8001), cand(8891)];
+  const t = setup({ ports: [8889], candidates: both, isLocal: true, lanePort: 8891 });
+  t.setDown(8889, true);
+  t.mon._afterLlmPoll();
+  t.advance(LLM_DOWN_GRACE_MS);
+  t.mon._afterLlmPoll();
+  await t.settle();
+  assert.deepEqual(t.follows.map((f) => f.to), [8891]);
+
+  // Remote Spark (env file is the dashboard host's) or a lane port that is not a candidate: no guess.
+  for (const opts of [{ isLocal: false, lanePort: 8891 }, { isLocal: true, lanePort: 8000 }]) {
+    const u = setup({ ports: [8889], candidates: both, ...opts });
+    u.setDown(8889, true);
+    u.mon._afterLlmPoll();
+    u.advance(LLM_DOWN_GRACE_MS);
+    u.mon._afterLlmPoll();
+    await u.settle();
+    assert.equal(u.follows.length, 0, JSON.stringify(opts));
   }
 });
 

@@ -217,6 +217,7 @@ export class SparkMonitor {
    *   pollIntervalMs?: number,
    *   onLlmPortFollow?: (sparkId: string, fromPort: number, toPort: number) => void,
    *   discoverLlmPorts?: typeof discoverLlmPorts,
+   *   readLanePort?: () => number|null,
    *   now?: () => number,
    * }} [options]
    *   pollIntervalMs: Settings → Poll interval; drives the fast collector timers.
@@ -228,6 +229,8 @@ export class SparkMonitor {
     this._discoverLlmPorts =
       typeof options.discoverLlmPorts === "function" ? options.discoverLlmPorts : discoverLlmPorts;
     this._now = typeof options.now === "function" ? options.now : () => Date.now();
+    this._readLanePort =
+      typeof options.readLanePort === "function" ? options.readLanePort : readEnvFileLanePort;
     // LLM port discovery / auto-follow state (see _afterLlmPoll).
     /** @type {Map<number, number>} configured port → first time seen unreachable */
     this._llmDownSince = new Map();
@@ -766,7 +769,10 @@ export class SparkMonitor {
     // usually keeps the same --api-key, and the key moves with the follow.
     const keys = spark?.llmApiKeys || {};
     const keyPort = downPorts[0] ?? configured[0];
-    const apiKey = keyPort != null ? keys[String(keyPort)] ?? null : null;
+    // Local Sparks fall back to the shared fleet key from the dspark env file.
+    const apiKey =
+      (keyPort != null ? keys[String(keyPort)] ?? null : null) ??
+      (spark?.isLocal ? loadFleetKey() : null);
 
     if (reason !== "baseline") {
       this._llmDiscovery = { ...this._llmDiscovery, status: "scanning", reason };
@@ -839,6 +845,9 @@ export class SparkMonitor {
    * configured port down, and exactly one usable LLM candidate that is new —
    * not seen before, or first seen shortly before the port went down. A
    * candidate still answering 401 with the old key is never followed.
+   * Several fresh candidates (a data-parallel swap brings up the router and
+   * its local replica together) are settled by the dspark env file's
+   * VLLM_PORT on a local Spark — the harness's own record of the live lane.
    * @param {number[]} downPorts
    * @param {{ port: number, auth?: boolean, modelId?: string|null }[]} candidates
    */
@@ -850,7 +859,12 @@ export class SparkMonitor {
       const firstSeen = this._llmKnownOtherPorts.get(c.port);
       return firstSeen == null || downAt - firstSeen <= LLM_FRESH_WINDOW_MS;
     });
-    return fresh.length === 1 ? fresh[0] : null;
+    if (fresh.length === 1) return fresh[0];
+    if (fresh.length > 1 && this.spark?.isLocal) {
+      const lanePort = this._readLanePort();
+      return fresh.find((c) => c.port === lanePort) ?? null;
+    }
+    return null;
   }
 
   /** Returns array of LLM ports from spark config. */
